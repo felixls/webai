@@ -1,0 +1,165 @@
+# webai
+
+[![webai screenshot](screenshot.png)](screenshot.png)
+
+A small chat frontend in the spirit of the llama.cpp web UI, with a Go
+backend. The backend is engine agnostic: it proxies any OpenAI-compatible
+server, so llama.cpp llama-server, vLLM, Ollama, LM Studio, OpenAI,
+OpenRouter and friends all work the same way.
+
+Single binary, no build step for the frontend: the UI is embedded with
+`embed.FS` and is plain HTML/CSS/JS.
+
+## Run
+
+```sh
+make build
+./bin/webai -engine http://localhost:8080   # llama-server
+```
+
+Open http://localhost:8090.
+
+More examples:
+
+```sh
+./bin/webai -engine http://localhost:11434            # Ollama (OpenAI endpoint)
+./bin/webai -engine http://localhost:8000/v1          # vLLM
+./bin/webai -engine https://openrouter.ai/api/v1 -api-key "$OPENROUTER_API_KEY"
+```
+
+## Docker / Podman
+
+The Containerfile is multi-stage, so no Go toolchain is needed on the host:
+
+```sh
+podman build -t webai .          # or: docker build -t webai .
+```
+
+Run it against an engine on the host (llama-server on :8080):
+
+```sh
+# podman: host services are reachable via host.containers.internal
+podman run --rm -p 8090:8090 webai \
+  -engine http://host.containers.internal:8080
+
+# docker on Linux: host.docker.internal needs a hint on older versions
+docker run --rm -p 8090:8090 \
+  --add-host=host.docker.internal:host-gateway webai \
+  -engine http://host.docker.internal:8080
+
+# or skip the network trickery entirely and share the host network
+podman run --rm --network host webai -engine http://localhost:8080
+```
+
+Configuration works the same as the binary: flags or env vars.
+
+```sh
+podman run --rm -p 8090:8090 \
+  -e WEBAI_ENGINE=https://openrouter.ai/api/v1 \
+  -e WEBAI_API_KEY="$OPENROUTER_API_KEY" \
+  webai
+```
+
+Open http://localhost:8090.
+
+## Flags
+
+| Flag | Env | Default | Meaning |
+| --- | --- | --- | --- |
+| `-listen` | `WEBAI_LISTEN` | `:8090` | address to listen on |
+| `-engine` | `WEBAI_ENGINE` | `http://localhost:8080` | engine base URL; `/v1` is appended when missing |
+| `-api-key` | `WEBAI_API_KEY` | empty | API key sent to the engine |
+| `-search` | `WEBAI_SEARCH_URL` | empty | search API used by the web tools; empty disables them |
+
+## API key
+
+If the engine answers `401`, the app prompts for an API key in the browser.
+The key is stored in the browser (localStorage) and sent with every request
+via the `X-Engine-Key` header, so a wrong or missing key never needs a
+server restart. Settings also allows overriding the engine URL and the key
+per browser; empty values fall back to the server defaults.
+
+## Endpoints
+
+| Method | Path | Meaning |
+| --- | --- | --- |
+| GET | `/` | the chat UI |
+| GET | `/api/config` | `{engine, hasKey}` server defaults |
+| GET | `/api/models` | model list, proxied from `<engine>/models` |
+| GET | `/api/caps` | `reasoning_effort_levels` and `context_size`, from `<engine>/props` |
+| POST | `/api/chat` | chat completions, streamed, proxied from `<engine>/chat/completions` |
+| POST | `/api/followups` | `{messages}` in, `{followups: [...]}` out: asks the engine for short follow-up questions shown as clickable chips |
+
+Engine-specific body fields (`top_k`, `min_p`, ...) pass through untouched;
+the proxy only adds `tools` and appends messages when the tool loop runs.
+
+## Web tools
+
+When the browser sends `X-Web-Tools: 1` (the default; toggle in Settings)
+and the server has a search API configured (`-search` / `WEBAI_SEARCH_URL`),
+the proxy offers the model two tools and runs the agent loop itself:
+
+- `web_search` - POSTs `{query, count}` to `<search>/api/search`
+- `web_fetch` - POSTs `{url}` to `<search>/api/fetch`, result truncated to
+  12000 characters
+
+The search service answers `/api/search` with `{results: [{title, url,
+snippet}]}` and `/api/fetch` with `{title, content}` (readable page content).
+Without `-search` the toggle is disabled in the UI. If the engine answers
+with tool calls, the proxy executes them, appends the assistant + tool
+messages, and asks the engine again (upper bound: 5 rounds). While tools run,
+synthetic `{"tool": ...}` SSE events are emitted so the UI can show
+`search "..." ok` rows above the answer. Tool exchanges are kept in the
+conversation history, so follow-up questions do not re-search. Engines whose
+chat template does not support tools: turn the toggle off.
+
+## UI
+
+- Conversations are stored in the browser (localStorage).
+- Model picker is filled from `<engine>/models`; free text is allowed.
+- Model thoughts are shown in a collapsible block, collapsed by default.
+  They come from a separate reasoning field (`reasoning_content`, `reasoning`,
+  `thinking`) or from inline `<think>` tags in the content, so both work.
+- Thinking level: sent as `reasoning_effort`. When the engine advertises its
+  levels (llama-server does, via `/props`) you get a dropdown, otherwise a
+  free-text field.
+- Web tool usage (search / fetch) is shown as small status rows above the
+  answer; see "Web tools" below.
+- After each answer the engine is asked for follow-up questions; they show
+  up as clickable chips below the stats line and send themselves as the
+  next message, so the conversation keeps going.
+- Every message has a copy button (appears on hover). AI messages also get
+  a retry button that regenerates the answer from that point (later turns
+  are dropped), and every message can be deleted; deleting the last message
+  of a conversation removes the conversation.
+- Answers show stats when the engine reports usage (`stream_options:
+  include_usage` is sent automatically): tokens/sec, token count and context
+  left. Context left needs the context size, which llama-server exposes via
+  `/props` (`n_ctx`); other engines just skip that part.
+- Settings: engine URL, API key, system prompt, temperature, max tokens.
+- Markdown rendering with code blocks and copy buttons, dark/light theme.
+- Code blocks are syntax highlighted with a vendored highlight.js (~38 common
+  languages: go, python, js/ts, rust, c/c++, java, sql, bash, json, yaml...).
+  Fences without a language hint are auto-detected.
+- SVG code blocks (an ```svg fence, or any block whose content is
+  `<svg>...</svg>`) render a live preview on a light canvas by default; the
+  codebar gets a preview/code toggle next to the copy button. Click the
+  preview or its expand button to open it full-page in an overlay; close
+  with the button, a click outside, or Esc.
+- Image attachments: the `image` button, clipboard paste and drag & drop
+  attach pictures (large ones are downscaled to 1280px JPEG so conversations
+  stay inside the localStorage quota). They are sent as OpenAI `image_url`
+  content parts, so vision models can describe them; thumbnails live in the
+  message and open full-size in the overlay when clicked.
+- A fresh chat is shown on load; previous conversations stay in the sidebar.
+- Enter sends, Shift+Enter is a newline, the send button becomes Stop
+  while streaming.
+
+## Dev
+
+```sh
+make install   # golangci-lint + air, into ./bin
+make test
+make lint
+make watch     # hot reload
+```

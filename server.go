@@ -1,0 +1,586 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+type server struct {
+	cfg    config
+	client *http.Client
+}
+
+func newHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+			TLSHandshakeTimeout: 10 * time.Second,
+		},
+		// no client Timeout: streaming responses stay open for minutes
+	}
+}
+
+// engineTarget is a resolved engine: base URL plus the API key to use.
+type engineTarget struct {
+	base   string
+	apiKey string
+}
+
+// resolveEngine picks the engine for one request. The X-Engine-Url and
+// X-Engine-Key headers let the browser switch engine or key without a
+// server restart; the flags/env values are the fallback.
+func (s *server) resolveEngine(r *http.Request) (engineTarget, error) {
+	base := s.cfg.engine
+	key := s.cfg.apiKey
+	if v := strings.TrimSpace(r.Header.Get("X-Engine-Url")); v != "" {
+		base = v
+	}
+	if v := r.Header.Get("X-Engine-Key"); v != "" {
+		key = v
+	}
+	return normalizeEngine(base, key)
+}
+
+// normalizeEngine trims the base URL and appends /v1 when missing, so the
+// engine can be pointed at http://host:8080 or http://host:8080/v1.
+func normalizeEngine(base, key string) (engineTarget, error) {
+	u, err := url.Parse(strings.TrimSpace(base))
+	if err != nil {
+		return engineTarget{}, fmt.Errorf("parse engine URL %q: %w", base, err)
+	}
+	if u.Host == "" {
+		return engineTarget{}, fmt.Errorf("engine URL %q has no host", base)
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(u.Path, "/v1") {
+		u.Path += "/v1"
+	}
+	return engineTarget{base: strings.TrimRight(u.String(), "/"), apiKey: key}, nil
+}
+
+func setAuth(req *http.Request, key string) {
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg, code string) {
+	writeJSON(w, status, map[string]any{"error": map[string]string{"message": msg, "code": code}})
+}
+
+func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"engine":    s.cfg.engine,
+		"hasKey":    s.cfg.apiKey != "",
+		"hasSearch": strings.TrimSpace(s.cfg.searchURL) != "",
+	})
+}
+
+type modelList struct {
+	Data []struct {
+		ID string `json:"id"`
+	} `json:"data"`
+}
+
+type propsCaps struct {
+	ChatTemplateCaps struct {
+		ReasoningEffortLevels []string `json:"reasoning_effort_levels"`
+	} `json:"chat_template_caps"`
+	NCtx int `json:"n_ctx"`
+}
+
+// handleCaps reports the reasoning effort levels the engine advertises via
+// its /props endpoint, so the UI can offer them. Engines without the field
+// answer with an empty list; the UI then falls back to a free-text input.
+func (s *server) handleCaps(w http.ResponseWriter, r *http.Request) {
+	levels := []string{}
+	ctxSize := 0
+	eng, err := s.resolveEngine(r)
+	if err == nil {
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, eng.base+"/props", nil)
+		if err == nil {
+			setAuth(req, eng.apiKey)
+			resp, err := s.client.Do(req)
+			if err == nil {
+				defer func() { _ = resp.Body.Close() }()
+				if resp.StatusCode == http.StatusOK {
+					var props propsCaps
+					if json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&props) == nil {
+						if props.ChatTemplateCaps.ReasoningEffortLevels != nil {
+							levels = props.ChatTemplateCaps.ReasoningEffortLevels
+						}
+						ctxSize = props.NCtx
+					}
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reasoning_effort_levels": levels,
+		"context_size":            ctxSize,
+	})
+}
+
+func (s *server) handleModels(w http.ResponseWriter, r *http.Request) {
+	eng, err := s.resolveEngine(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "")
+		return
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, eng.base+"/models", nil)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "")
+		return
+	}
+	setAuth(req, eng.apiKey)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "engine unreachable: "+err.Error(), "")
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusUnauthorized {
+		writeError(w, http.StatusUnauthorized, "engine asked for an API key", "api_key_required")
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		writeError(w, resp.StatusCode, strings.TrimSpace(string(body)), "")
+		return
+	}
+	var list modelList
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		writeError(w, http.StatusBadGateway, "bad models response: "+err.Error(), "")
+		return
+	}
+	ids := make([]string, 0, len(list.Data))
+	for _, m := range list.Data {
+		ids = append(ids, m.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": ids})
+}
+
+// followupReq is what the browser sends: the conversation so far plus the
+// model to ask.
+type followupReq struct {
+	Model    string           `json:"model"`
+	Messages []map[string]any `json:"messages"`
+}
+
+const (
+	followupCount  = 3    // questions suggested per answer
+	followupHist   = 8    // conversation messages kept in the prompt
+	followupMaxRun = 1500 // characters kept per message
+)
+
+// handleFollowups asks the engine for short follow-up questions the user
+// could ask next. Best effort: any failure answers with an empty list.
+func (s *server) handleFollowups(w http.ResponseWriter, r *http.Request) {
+	empty := map[string]any{"followups": []string{}}
+	eng, err := s.resolveEngine(r)
+	if err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	var req followupReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"model":  req.Model,
+		"stream": false,
+		"messages": []map[string]any{{
+			"role":    "user",
+			"content": followupPrompt(req.Messages),
+		}},
+	})
+	if err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	ereq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, eng.base+"/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	ereq.Header.Set("Content-Type", "application/json")
+	setAuth(ereq, eng.apiKey)
+
+	resp, err := s.client.Do(ereq)
+	if err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var data struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	content := ""
+	if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&data) == nil && len(data.Choices) > 0 {
+		content = data.Choices[0].Message.Content
+	}
+	followups := parseFollowups(content)
+	if followups == nil {
+		followups = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"followups": followups})
+}
+
+func followupPrompt(messages []map[string]any) string {
+	var b strings.Builder
+	b.WriteString("Recent part of a conversation between a user and an assistant:\n\n")
+	if n := len(messages); n > followupHist {
+		messages = messages[n-followupHist:]
+	}
+	for _, m := range messages {
+		role, _ := m["role"].(string)
+		content, _ := m["content"].(string)
+		content = strings.TrimSpace(content)
+		if len(content) > followupMaxRun {
+			content = content[:followupMaxRun] + "..."
+		}
+		if content == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "%s: %s\n", role, content)
+	}
+	fmt.Fprintf(&b, "\nSuggest up to %d short follow-up questions the user might ask next to keep the conversation going. Reply with the questions only, one per line. No numbering, no bullets, no quotes, no preamble. Each question under 90 characters.", followupCount)
+	return b.String()
+}
+
+// parseFollowups turns whatever the engine answered into a short list of
+// questions: plain lines, numbered or bulleted lists, code fences and JSON
+// arrays are all accepted.
+func parseFollowups(content string) []string {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return nil
+	}
+	if strings.HasPrefix(content, "```") {
+		if i := strings.Index(content, "\n"); i >= 0 {
+			content = content[i+1:]
+		}
+		if j := strings.LastIndex(content, "```"); j >= 0 {
+			content = content[:j]
+		}
+	}
+	if strings.HasPrefix(content, "[") {
+		var arr []string
+		if json.Unmarshal([]byte(content), &arr) == nil {
+			return cleanFollowups(arr)
+		}
+	}
+	var lines []string
+	for _, line := range strings.Split(content, "\n") {
+		if l := stripFollowupBullet(line); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	return cleanFollowups(lines)
+}
+
+func stripFollowupBullet(line string) string {
+	line = strings.TrimSpace(line)
+	for _, p := range []string{"- ", "* ", "> "} {
+		line = strings.TrimPrefix(line, p)
+	}
+	// numbered: "1. foo", "12) foo"
+	i := 0
+	for i < len(line) && i < 4 && line[i] >= '0' && line[i] <= '9' {
+		i++
+	}
+	if i > 0 && i < len(line) && (line[i] == '.' || line[i] == ':' || line[i] == ')') {
+		if rest := strings.TrimSpace(line[i+1:]); rest != "" {
+			return rest
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
+func cleanFollowups(lines []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, l := range lines {
+		l = strings.TrimSpace(strings.Trim(strings.TrimSpace(l), "\"'`"))
+		if l == "" || seen[l] {
+			continue
+		}
+		if len(l) > 120 {
+			l = l[:117] + "..."
+		}
+		seen[l] = true
+		out = append(out, l)
+		if len(out) == followupCount {
+			break
+		}
+	}
+	return out
+}
+
+func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
+	eng, err := s.resolveEngine(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "")
+		return
+	}
+	var body map[string]any
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024*1024)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "bad request body: "+err.Error(), "")
+		return
+	}
+	messages, _ := body["messages"].([]any)
+	webTools := r.Header.Get("X-Web-Tools") == "1"
+
+	// Tool loop: the engine may answer with tool calls instead of text. We
+	// execute them against the search API, feed the results back and ask
+	// again, until the engine produces a final answer.
+	for round := 0; ; round++ {
+		if webTools {
+			body["tools"] = webToolDefs()
+		} else {
+			delete(body, "tools")
+		}
+		body["messages"] = messages
+
+		payload, err := json.Marshal(body)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error(), "")
+			return
+		}
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, eng.base+"/chat/completions", bytes.NewReader(payload))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error(), "")
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		setAuth(req, eng.apiKey)
+
+		resp, err := s.client.Do(req)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "engine unreachable: "+err.Error(), "")
+			return
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized {
+			msg := "engine asked for an API key"
+			var errBody struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&errBody) == nil && errBody.Error.Message != "" {
+				msg = errBody.Error.Message
+			}
+			_ = resp.Body.Close()
+			writeError(w, http.StatusUnauthorized, msg, "api_key_required")
+			return
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			if v := resp.Header.Get("Content-Type"); v != "" {
+				w.Header().Set("Content-Type", v)
+			}
+			w.WriteHeader(resp.StatusCode)
+			streamCopy(w, r, resp.Body)
+			_ = resp.Body.Close()
+			return
+		}
+
+		if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+
+			out := streamEngineChat(w, resp.Body)
+			_ = resp.Body.Close()
+
+			normalizeToolCallIDs(out.toolCalls)
+			out.toolCalls = dropBrokenCalls(out.toolCalls)
+			if !webTools || len(out.toolCalls) == 0 || round >= maxToolRounds {
+				return
+			}
+			messages = append(messages, assistantToolMessage(out.content, out.toolCalls))
+			messages = s.runToolCalls(w, r, out.toolCalls, messages)
+			continue
+		}
+
+		var data map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+			_ = resp.Body.Close()
+			writeError(w, http.StatusBadGateway, "bad engine response: "+err.Error(), "")
+			return
+		}
+		_ = resp.Body.Close()
+
+		var calls []toolCall
+		if webTools && round < maxToolRounds {
+			calls = toolCallsFromChoice(choiceFromData(data))
+			normalizeToolCallIDs(calls)
+			calls = dropBrokenCalls(calls)
+		}
+		if len(calls) > 0 {
+			messages = append(messages, assistantToolMessage(choiceContent(choiceFromData(data)), calls))
+			messages = s.appendToolResults(r, calls, messages)
+			continue
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(data)
+		return
+	}
+}
+
+// streamResult is what the proxy collects from one engine stream.
+type streamResult struct {
+	content   string
+	toolCalls []toolCall
+}
+
+// streamEngineChat forwards the engine's SSE stream to the client chunk by
+// chunk and, at the same time, parses it to collect the assistant content
+// and any tool calls, so the tool loop can continue the conversation.
+func streamEngineChat(w http.ResponseWriter, body io.Reader) streamResult {
+	rc := http.NewResponseController(w)
+	buf := make([]byte, 8*1024)
+	var pending []byte
+	var res streamResult
+	calls := map[int]*toolCall{}
+
+	parseInto := func(payload []byte) {
+		var j struct {
+			Choices []struct {
+				Delta struct {
+					Content   *string `json:"content"`
+					ToolCalls []struct {
+						Index    *int   `json:"index"`
+						ID       string `json:"id"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal(payload, &j) != nil {
+			return
+		}
+		for _, c := range j.Choices {
+			if c.Delta.Content != nil {
+				res.content += *c.Delta.Content
+			}
+			for _, tc := range c.Delta.ToolCalls {
+				idx := 0
+				if tc.Index != nil {
+					idx = *tc.Index
+				}
+				call := calls[idx]
+				if call == nil {
+					call = &toolCall{}
+					calls[idx] = call
+				}
+				if tc.ID != "" {
+					call.id = tc.ID
+				}
+				if tc.Function.Name != "" {
+					call.name = tc.Function.Name
+				}
+				call.args += tc.Function.Arguments
+			}
+		}
+	}
+
+	handleEvent := func(event []byte) {
+		for _, line := range strings.Split(string(event), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			payload := strings.TrimSpace(line[len("data:"):])
+			if payload == "" || payload == "[DONE]" {
+				continue
+			}
+			parseInto([]byte(payload))
+		}
+	}
+
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return res
+			}
+			_ = rc.Flush()
+			pending = append(pending, buf[:n]...)
+			for {
+				i := bytes.Index(pending, []byte("\n\n"))
+				if i < 0 {
+					break
+				}
+				handleEvent(pending[:i])
+				pending = pending[i+2:]
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if len(pending) > 0 {
+		handleEvent(pending)
+	}
+
+	maxIdx := -1
+	for i := range calls {
+		if i > maxIdx {
+			maxIdx = i
+		}
+	}
+	for i := 0; i <= maxIdx; i++ {
+		if c := calls[i]; c != nil && (c.name != "" || c.id != "") {
+			res.toolCalls = append(res.toolCalls, *c)
+		}
+	}
+	return res
+}
+
+// streamCopy copies body to the client chunk by chunk, flushing so SSE
+// events reach the browser as they arrive.
+func streamCopy(w http.ResponseWriter, r *http.Request, body io.Reader) {
+	rc := http.NewResponseController(w)
+	buf := make([]byte, 8*1024)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			_ = rc.Flush()
+		}
+		if err != nil {
+			return
+		}
+	}
+}

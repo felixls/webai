@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2d3038">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+<title>WebAI</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="sidebar-top">
+      <button id="new-chat" class="btn primary">New chat</button>
+      <button id="close-sidebar" class="icon-btn" title="Close" aria-label="Close">&times;</button>
+    </div>
+    <nav id="convo-list" aria-label="Conversations"></nav>
+    <div class="sidebar-bottom">
+      <button id="open-settings" class="btn ghost">Settings</button>
+      <button id="toggle-theme" class="btn ghost">Light mode</button>
+    </div>
+  </aside>
+  <div id="backdrop"></div>
+  <main id="main">
+    <header id="topbar">
+      <button id="open-sidebar" class="icon-btn" title="Chats" aria-label="Chats">&#9776;</button>
+      <div class="brand"><img src="favicon.svg" alt="" width="20" height="20">WebAI</div>
+      <button id="toggle-fullscreen" class="icon-btn" title="Fullscreen" aria-label="Toggle fullscreen">&#x26F6;</button>
+    </header>
+    <section id="chat" aria-live="polite"></section>
+    <div id="notice" hidden></div>
+    <footer id="composer">
+      <div id="attachments" hidden></div>
+      <div class="composer-card">
+        <textarea id="input" rows="1" placeholder="Send a message..." aria-label="Message"></textarea>
+        <div class="composer-bar">
+          <div id="model-wrap">
+            <button id="model" class="cbtn" title="Pick a model" aria-label="Pick a model" aria-haspopup="listbox">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 3v3"/><path d="M12 18v3"/><path d="M3 12h3"/><path d="M18 12h3"/><path d="m5.6 5.6 2.1 2.1"/><path d="m16.3 16.3 2.1 2.1"/><path d="m18.4 5.6-2.1 2.1"/><path d="m7.7 16.3-2.1 2.1"/></svg>
+              <span class="model-label">Default</span>
+              <svg class="model-caret" width="10" height="6" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m1 1 4 4 4-4"/></svg>
+            </button>
+            <div id="model-pop" hidden>
+              <input id="model-search" type="text" placeholder="Search models..." autocomplete="off" spellcheck="false" aria-label="Search models">
+              <div id="model-list" role="listbox" aria-label="Models"></div>
+            </div>
+          </div>
+          <input id="attach-file" type="file" accept="image/*" multiple hidden>
+          <button id="attach" class="cbtn" title="Attach image" aria-label="Attach">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+          </button>
+          <button id="send" title="Send" aria-label="Send">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+          </button>
+        </div>
+      </div>
+    </footer>
+  </main>
+</div>
+
+<dialog id="key-dialog">
+  <form method="dialog">
+    <h2>API key required</h2>
+    <p id="key-error">The engine asked for an API key.</p>
+    <input id="key-input" type="password" placeholder="API key" autocomplete="off" aria-label="API key">
+    <div class="dialog-actions">
+      <button value="cancel" class="btn ghost">Cancel</button>
+      <button value="save" class="btn primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="settings-dialog">
+  <form method="dialog">
+    <h2>Settings</h2>
+    <label>Engine URL
+      <input id="set-engine" type="text" placeholder="http://localhost:8080" autocomplete="off">
+    </label>
+    <label>API key
+      <input id="set-key" type="password" placeholder="leave empty to use the server key" autocomplete="off">
+    </label>
+    <label>System prompt
+      <textarea id="set-system" rows="3" placeholder="optional"></textarea>
+    </label>
+    <div class="row">
+      <label>Temperature
+        <input id="set-temp" type="number" step="0.1" min="0" max="2" placeholder="engine default">
+      </label>
+      <label>Max tokens
+        <input id="set-maxtok" type="number" min="1" placeholder="engine default">
+      </label>
+    </div>
+    <div class="field">
+      <label for="set-thinking">Thinking level</label>
+      <div id="thinking-control"></div>
+    </div>
+    <label class="check"><input id="set-webtools" type="checkbox"> Web tools (search + fetch)</label>
+    <p class="hint">Web tools need a search API on the server (<code>-search</code>). Engine URL and API key override the server defaults and are kept in this browser only.</p>
+    <div class="dialog-actions">
+      <button value="cancel" class="btn ghost">Cancel</button>
+      <button value="save" class="btn primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="svg-overlay" hidden>
+  <button type="button" class="svg-overlay-close">close</button>
+  <div class="svg-overlay-inner">
+    <div class="svg-overlay-body"></div>
+  </div>
+</div>
+
+<script src="vendor/highlight.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

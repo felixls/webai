@@ -1,0 +1,209 @@
+/* ---- composer (unified input card) ---- */
+
+#composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  /* safe-area insets: Android nav bar / iOS home indicator below */
+  padding: 10px max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  max-width: 892px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.composer-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 16px;
+  padding: 10px 10px 8px;
+  transition: border-color 0.12s;
+}
+
+.composer-card:focus-within { border-color: var(--accent); }
+
+#composer.dragover .composer-card {
+  outline: 2px dashed var(--accent);
+  outline-offset: 2px;
+}
+
+#input {
+  resize: none;
+  background: none;
+  border: none;
+  color: var(--text);
+  font: inherit;
+  padding: 2px 4px;
+  max-height: 200px;
+}
+#input:focus { outline: none; }
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* the model chip shows the active model (or "Default") */
+#model {
+  width: auto;
+  max-width: 180px;
+  gap: 6px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-size: 0.8125rem;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#model .model-label { overflow: hidden; text-overflow: ellipsis; }
+#model .model-caret { flex-shrink: 0; opacity: 0.6; }
+
+#model-wrap {
+  position: relative;
+  display: flex;
+}
+
+#model.active {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+/* popover: ~3x the height of the input + buttons row */
+#model-pop {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  z-index: 30;
+  width: 280px;
+  max-height: 320px;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  box-shadow: 0 8px 28px oklch(0 0 0 / 0.35);
+  padding: 8px;
+  gap: 6px;
+}
+
+#model-pop[hidden] { display: none; }
+
+#model-search {
+  flex-shrink: 0;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 0.875rem;
+  padding: 7px 10px;
+}
+#model-search:focus-visible { outline-offset: 0; }
+
+#model-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+}
+
+.model-opt {
+  text-align: left;
+  background: none;
+  border: none;
+  border-radius: 8px;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.875rem;
+  padding: 7px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.model-opt:hover { background: var(--surface-2); }
+.model-opt.selected {
+  background: var(--user-bubble);
+  font-weight: 600;
+}
+.model-opt.selected::after { content: " ✓"; color: var(--accent); }
+
+.model-empty {
+  padding: 8px 10px;
+  color: var(--text-muted);
+  font-size: 0.875rem;
+}
+
+.cbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.cbtn:hover { background: var(--surface-2); color: var(--text); }
+.cbtn:disabled { opacity: 0.4; cursor: default; }
+.cbtn svg { display: block; }
+
+#send {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+#send:disabled { opacity: 0.4; cursor: default; }
+#send.stop { background: var(--surface-2); color: var(--text); }
+
+/* landscape phones: put input + action buttons on one row to save height */
+@media (max-width: 1024px) and (orientation: landscape) {
+  .composer-card {
+    flex-direction: row;
+    align-items: flex-end;
+    gap: 6px;
+    padding: 6px 8px 6px;
+  }
+  #input {
+    flex: 1;
+    min-width: 0;
+    max-height: 80px;
+  }
+  .composer-bar {
+    flex-direction: row;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  #model {
+    max-width: 100px;
+    font-size: 0.75rem;
+    padding: 0 8px;
+    height: 28px;
+  }
+  .cbtn, #send {
+    width: 28px;
+    height: 28px;
+  }
+}

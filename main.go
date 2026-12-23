@@ -1,0 +1,74 @@
+// Command webai serves a chat UI and proxies it to an engine. The engine is
+// any OpenAI-compatible server: llama.cpp llama-server, vLLM, Ollama, LM
+// Studio, OpenAI, OpenRouter, ...
+package main
+
+import (
+	"embed"
+	"flag"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+)
+
+//go:embed web
+var webFS embed.FS
+
+// mux builds the HTTP handler; split out so tests can exercise the routes
+// without serving.
+func (srv *server) mux(web fs.FS) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /live", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	// Serve the PWA manifest with the right content type: Go's mime table
+	// does not know .webmanifest, so FileServer would send octet-stream.
+	mux.HandleFunc("GET /manifest.webmanifest", func(w http.ResponseWriter, r *http.Request) {
+		b, err := fs.ReadFile(web, "manifest.webmanifest")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/manifest+json")
+		_, _ = w.Write(b)
+	})
+	mux.Handle("/", http.FileServer(http.FS(web)))
+	mux.HandleFunc("GET /api/config", srv.handleConfig)
+	mux.HandleFunc("GET /api/models", srv.handleModels)
+	mux.HandleFunc("GET /api/caps", srv.handleCaps)
+	mux.HandleFunc("POST /api/followups", srv.handleFollowups)
+	mux.HandleFunc("POST /api/chat", srv.handleChat)
+	return mux
+}
+
+type config struct {
+	listen    string
+	engine    string
+	apiKey    string
+	searchURL string
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	cfg := config{}
+	flag.StringVar(&cfg.listen, "listen", envOr("WEBAI_LISTEN", ":8090"), "address to listen on")
+	flag.StringVar(&cfg.engine, "engine", envOr("WEBAI_ENGINE", "http://localhost:8080"), "engine base URL, OpenAI-compatible; /v1 is appended when missing")
+	flag.StringVar(&cfg.apiKey, "api-key", envOr("WEBAI_API_KEY", ""), "API key for the engine")
+	flag.StringVar(&cfg.searchURL, "search", envOr("WEBAI_SEARCH_URL", ""), "search API base URL, used by the web_search and web_fetch tools (empty disables web tools)")
+	flag.Parse()
+
+	srv := &server{cfg: cfg, client: newHTTPClient()}
+
+	web, err := fs.Sub(webFS, "web")
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("webai listening on %s, engine %s", cfg.listen, cfg.engine)
+	log.Fatal(http.ListenAndServe(cfg.listen, srv.mux(web)))
+}
