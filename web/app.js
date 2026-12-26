@@ -734,11 +734,12 @@ async function loadModels() {
     // engine offline; the popover just offers Default
   }
   // keep the saved model when the engine still offers it; otherwise fall
-  // back to the only model if there is exactly one
+  // back to the first model offered (sorted a-z) — the engine only honors
+  // an explicit id, so "Default" breaks with more than one model loaded
   const saved = settings.model || "";
   const offered = modelCache.some((id) => id === saved);
   if (saved && offered) setModel(saved);
-  else if (!saved && modelCache.length === 1) setModel(modelCache[0]);
+  else if (modelCache.length) setModel([...modelCache].sort((a, b) => a.localeCompare(b))[0]);
   else setModel("");
   if (modelPopOpen()) renderModelList($("#model-search").value);
 }
