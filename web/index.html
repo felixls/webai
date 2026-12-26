@@ -142,8 +142,39 @@
     </div>
     <p class="hint">Web tools need a search API on the server (<code>-search</code>). Engine URL and API key override the server defaults and are kept in this browser only.</p>
     <div class="dialog-actions">
+      <button value="share" class="btn ghost" id="set-share">Share (QR)</button>
       <button value="cancel" class="btn ghost">Cancel</button>
       <button value="save" class="btn primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="share-dialog">
+  <form method="dialog">
+    <h2>Share settings</h2>
+    <p>Scan the QR on the other device, then type the key there. The key is not in the QR.</p>
+    <div id="share-qr" class="share-qr"></div>
+    <label class="share-key-label">Key
+      <output id="share-key"></output>
+    </label>
+    <div class="dialog-actions">
+      <button id="share-regen" class="btn ghost" type="button">New key</button>
+      <button value="cancel" class="btn primary">Close</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="import-dialog">
+  <form method="dialog">
+    <h2>Import settings</h2>
+    <p>Another device shared its settings. Type the key shown there.</p>
+    <label>Key
+      <input id="import-key" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" autofocus>
+    </label>
+    <p id="import-error" class="hint" hidden></p>
+    <div class="dialog-actions">
+      <button value="cancel" class="btn ghost">Skip</button>
+      <button value="import" class="btn primary" id="import-btn">Import</button>
     </div>
   </form>
 </dialog>
@@ -156,6 +187,7 @@
 </div>
 
 <script src="vendor/highlight.min.js"></script>
+<script src="vendor/qrcode.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

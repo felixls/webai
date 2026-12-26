@@ -677,6 +677,17 @@ dialog .row label { flex: 1; }
 
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
+/* share-settings QR dialog */
+.share-qr { display: flex; justify-content: center; padding: 8px 0; }
+.share-qr svg { width: min(260px, 70vw); height: auto; background: #fff; border-radius: 8px; padding: 8px; }
+.share-key-label { align-items: center; }
+.share-key-label output {
+  font-size: 1.5rem;
+  letter-spacing: 0.3em;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
 /* mobile */
 
 #backdrop { display: none; }

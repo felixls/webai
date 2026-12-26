@@ -2191,6 +2191,10 @@ $("#set-tts-engine").addEventListener("change", updateTtsKeyState);
 $("#set-stt-engine").addEventListener("change", updateSttUrlState);
 
 settingsDialog.addEventListener("close", () => {
+  if (settingsDialog.returnValue === "share") {
+    openShareDialog(); // shares the saved settings
+    return;
+  }
   if (settingsDialog.returnValue !== "save") return;
   settings.engineUrl = $("#set-engine").value.trim();
   settings.apiKey = $("#set-key").value.trim();
@@ -2212,6 +2216,121 @@ settingsDialog.addEventListener("close", () => {
   saveSettings();
   loadModels();
   loadCaps();
+});
+
+// ------------------------------------------------------- share via QR
+
+// Settings travel to another device as an encrypted URL fragment: the QR
+// carries only ciphertext; the short numeric key is typed on the receiving
+// device, so it never appears in the QR (or the URL history).
+const shareDialog = $("#share-dialog");
+const importDialog = $("#import-dialog");
+let shareKey = "";
+
+function randomShareKey() {
+  const d = crypto.getRandomValues(new Uint8Array(8));
+  return [...d].map((n) => String(n % 10)).join("");
+}
+
+function b64url(bytes) {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function unb64url(s) {
+  s = s.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4) s += "=";
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function deriveShareKey(key, salt) {
+  const material = await crypto.subtle.importKey("raw", new TextEncoder().encode(key), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: 150000, hash: "SHA-256" },
+    material,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+async function renderShareQr() {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const k = await deriveShareKey(shareKey, salt);
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, k, new TextEncoder().encode(JSON.stringify(settings)))
+  );
+  const all = new Uint8Array(salt.length + iv.length + ct.length);
+  all.set(salt, 0);
+  all.set(iv, salt.length);
+  all.set(ct, salt.length + iv.length);
+  const url = location.origin + "/#cfg=" + b64url(all);
+  const qr = qrcode(0, "M");
+  qr.addData(url);
+  qr.make();
+  $("#share-qr").innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+}
+
+async function openShareDialog() {
+  if (!crypto.subtle) {
+    showNotice("Share needs a secure context (WebCrypto).");
+    return;
+  }
+  shareKey = randomShareKey();
+  $("#share-key").textContent = shareKey;
+  await renderShareQr();
+  shareDialog.showModal();
+}
+
+$("#share-regen").addEventListener("click", async () => {
+  shareKey = randomShareKey();
+  $("#share-key").textContent = shareKey;
+  await renderShareQr();
+});
+
+// Import: a #cfg=<payload> fragment in the URL opens the key dialog.
+let pendingCfg = null;
+
+async function importFromUrl() {
+  const m = location.hash.match(/^#cfg=(.+)$/);
+  if (!m) return;
+  pendingCfg = m[1];
+  $("#import-error").hidden = true;
+  $("#import-key").value = "";
+  importDialog.showModal();
+}
+
+importDialog.addEventListener("close", async () => {
+  if (importDialog.returnValue !== "import" || !pendingCfg) return;
+  const err = $("#import-error");
+  let imported;
+  try {
+    const all = unb64url(pendingCfg);
+    const salt = all.slice(0, 16);
+    const iv = all.slice(16, 28);
+    const ct = all.slice(28);
+    const k = await deriveShareKey($("#import-key").value.trim(), salt);
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, k, ct);
+    imported = JSON.parse(new TextDecoder().decode(pt));
+  } catch {
+    err.textContent = "Wrong key?";
+    err.hidden = false;
+    importDialog.showModal(); // let them retry; pendingCfg stays for another try
+    return;
+  }
+  pendingCfg = null;
+  Object.assign(settings, imported);
+  saveSettings();
+  applyTheme();
+  loadModels();
+  loadCaps();
+  history.replaceState(null, "", location.pathname + location.search);
+  showNotice("Settings imported.");
 });
 
 // Full-page overlay for big SVGs and images.
@@ -2352,6 +2471,7 @@ function init() {
   renderChat();
   loadModels();
   loadCaps();
+  importFromUrl(); // #cfg=... from a shared QR opens the key dialog
 
   // keep the composer visible when Chrome resizes the viewport
   // (pull-to-refresh, URL bar show/hide, keyboard, etc.)
