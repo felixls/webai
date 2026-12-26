@@ -109,13 +109,29 @@
 #model-list {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-height: 0;
+  scrollbar-width: thin;
+  padding-top: 2px;
+  border-top: 1px solid var(--hairline);
 }
 
+#model-list::-webkit-scrollbar { width: 8px; }
+#model-list::-webkit-scrollbar-thumb {
+  background: var(--surface-2);
+  border-radius: 999px;
+}
+
+/* rows must not shrink: overflow:hidden would zero their automatic min size
+   and squash them instead of letting the list scroll */
 .model-opt {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   text-align: left;
   background: none;
   border: none;
@@ -123,20 +139,29 @@
   color: var(--text);
   font: inherit;
   font-size: 0.875rem;
-  padding: 7px 10px;
+  line-height: 1.4;
+  min-height: 34px;
+  padding: 6px 10px;
   cursor: pointer;
-  white-space: nowrap;
+}
+.model-name {
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-check {
+  margin-left: auto;
+  flex: none;
+  color: var(--accent);
 }
 .model-opt:hover { background: var(--surface-2); }
 .model-opt.selected {
   background: var(--user-bubble);
   font-weight: 600;
 }
-.model-opt.selected::after { content: " ✓"; color: var(--accent); }
 
 .model-empty {
+  flex: none;
   padding: 8px 10px;
   color: var(--text-muted);
   font-size: 0.875rem;

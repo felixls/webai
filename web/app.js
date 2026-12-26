@@ -751,12 +751,24 @@ function renderModelList(query) {
   list.innerHTML = "";
 
   const addOpt = (id, label) => {
+    const selected = modelValue() === id;
     const opt = document.createElement("button");
     opt.type = "button";
-    opt.className = "model-opt" + (modelValue() === id ? " selected" : "");
+    opt.className = "model-opt" + (selected ? " selected" : "");
     opt.setAttribute("role", "option");
-    opt.textContent = label;
+    opt.setAttribute("aria-selected", selected ? "true" : "false");
     opt.dataset.model = id;
+    const name = document.createElement("span");
+    name.className = "model-name";
+    name.textContent = label;
+    opt.appendChild(name);
+    if (selected) {
+      const check = document.createElement("span");
+      check.className = "model-check";
+      check.textContent = "\u2713";
+      check.setAttribute("aria-hidden", "true");
+      opt.appendChild(check);
+    }
     list.appendChild(opt);
   };
 
