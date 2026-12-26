@@ -618,6 +618,34 @@ dialog input:disabled {
   opacity: 0.45;
 }
 
+/* combobox dropdown (kokoro voice picker): bounded and scrollable, unlike a
+   native datalist which grows to the full list height. Opens upward: on
+   mobile the dialog is tall enough that a downward list pushes the whole
+   screen into scrolling. */
+dialog .field.combo { position: relative; }
+dialog .combo-list {
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  right: 0;
+  z-index: 10;
+  max-height: 220px;
+  overflow-y: auto;
+  margin-bottom: 4px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px oklch(0 0 0 / 0.25);
+}
+dialog .combo-item {
+  padding: 6px 10px;
+  font-size: 0.875rem;
+  color: var(--text);
+  cursor: pointer;
+}
+dialog .combo-item:hover { background: var(--surface-2); }
+dialog .combo-item.combo-empty { color: var(--text-muted); cursor: default; }
+
 /* display:flex above would override the UA [hidden] rule */
 dialog label[hidden] { display: none; }
 

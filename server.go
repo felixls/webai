@@ -166,6 +166,65 @@ func (s *server) handleTTS(w http.ResponseWriter, r *http.Request) {
 	streamCopy(w, r, resp.Body)
 }
 
+// ttsVoiceList is the shape kokoro's /audio/voices answers with: voices as
+// plain strings, or as {id, name} objects (the endpoint has returned both).
+type ttsVoiceList struct {
+	Voices []json.RawMessage `json:"voices"`
+}
+
+// handleTTSVoices proxies kokoro's /audio/voices so the settings dialog can
+// offer the real voice list instead of a hardcoded one. Failures answer with
+// an empty list and narrated-style 200 so the browser keeps its fallback.
+func (s *server) handleTTSVoices(w http.ResponseWriter, r *http.Request) {
+	empty := map[string]any{"voices": []string{}}
+	tts, err := normalizeEngine(s.cfg.ttsURL, s.cfg.ttsKey)
+	if err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	if v := strings.TrimSpace(r.Header.Get("X-Web-Tts-Key")); v != "" {
+		tts.apiKey = v
+	}
+	treq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, tts.base+"/audio/voices", nil)
+	if err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	setAuth(treq, tts.apiKey)
+	resp, err := s.client.Do(treq)
+	if err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	var list ttsVoiceList
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&list) == nil && len(list.Voices) > 0 {
+		voices := make([]string, 0, len(list.Voices))
+		for _, raw := range list.Voices {
+			var str string
+			if json.Unmarshal(raw, &str) == nil && str != "" {
+				voices = append(voices, str)
+				continue
+			}
+			var obj struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(raw, &obj) == nil && obj.ID != "" {
+				voices = append(voices, obj.ID)
+			}
+		}
+		if len(voices) > 0 {
+			empty = map[string]any{"voices": voices}
+		}
+	}
+	writeJSON(w, http.StatusOK, empty)
+}
+
 type modelList struct {
 	Data []struct {
 		ID string `json:"id"`

@@ -92,7 +92,8 @@ per browser; empty values fall back to the server defaults.
 | GET | `/api/caps` | `reasoning_effort_levels` and `context_size`, from `<engine>/props` |
 | POST | `/api/chat` | chat completions, streamed, proxied from `<engine>/chat/completions` |
 | POST | `/api/followups` | `{messages}` in, `{followups: [...]}` out: asks the engine for short follow-up questions shown as clickable chips |
-| POST | `/api/tts` | `{text}` in, mp3 out: read-aloud responses, proxied from `<tts>/audio/speech` (kokoro) |
+| POST | `/api/tts` | `{text, voice}` in, mp3 out: read-aloud responses, proxied from `<tts>/audio/speech` (kokoro); empty voice falls back to `af_heart` |
+| GET | `/api/tts/voices` | `{voices: [...]}` out: the kokoro voice list for the Settings picker, normalized from strings or `{id, name}` objects; failures answer empty so the browser keeps its fallback list |
 | POST | `/api/stt` | WAV in, `{text}` out: dictation, transcribed by a wyoming STT server (`-stt`; `X-Web-Stt-Url` overrides per request) |
 | POST | `/api/narrate` | `{text}` in, `{text, narrated}` out: asks the engine for a spoken-friendly rewrite of an answer (numbers, slash words and symbols written out); used by read aloud, failures answer with the original text and `narrated: false` |
 
@@ -154,7 +155,8 @@ chat template does not support tools: turn the toggle off.
   service ending without text), fall back to the wyoming server.
 - Read aloud: a speak button on every AI answer, using the browser's TTS by
   default or kokoro (`-tts` / `WEBAI_TTS_URL`, key via `-tts-key` /
-  `WEBAI_TTS_KEY` or the Settings dialog); optional auto read-aloud toggle.
+  `WEBAI_TTS_KEY` or the Settings dialog), with the kokoro voice selectable
+  from the server's own voice list; optional auto read-aloud toggle.
   Before speaking, the answer is sent through the engine once (`/api/narrate`)
   for a spoken-friendly rewrite - numbers, slash-separated words and symbols
   written the way they are read aloud. The rewrite is cached per message;

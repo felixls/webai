@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -599,5 +600,72 @@ func TestNarrate(t *testing.T) {
 	}
 	if got.Text != "The server has 3.5GB of memory." || got.Narrated {
 		t.Errorf("body = %+v, want original text with narrated false", got)
+	}
+}
+
+// TestTTSVoices: /api/tts/voices proxies kokoro's /audio/voices and
+// normalizes both plain-string and {id, name} object forms; failures answer
+// with an empty list so the browser keeps its fallback options.
+func TestTTSVoices(t *testing.T) {
+	var mode string
+	var gotKey string
+	kokoro := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if mode != "empty" && r.URL.Path != "/v1/audio/voices" {
+			t.Errorf("path = %q, want /v1/audio/voices", r.URL.Path)
+		}
+		gotKey = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		switch mode {
+		case "objects":
+			_, _ = io.WriteString(w, `{"voices":[{"id":"af_heart","name":"af_heart"},{"id":"bf_emma","name":"British female"}]}`)
+		case "empty":
+			_, _ = io.WriteString(w, `{"voices":[]}`)
+		default: // strings
+			_, _ = io.WriteString(w, `{"voices":["af_heart","af_bella"]}`)
+		}
+	}))
+	defer kokoro.Close()
+
+	s := testServer(kokoro.URL)
+	s.cfg.ttsURL = kokoro.URL
+	s.cfg.ttsKey = "srv-key"
+
+	get := func() map[string]any {
+		rec := httptest.NewRecorder()
+		s.handleTTSVoices(rec, httptest.NewRequest(http.MethodGet, "/api/tts/voices", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		voices, _ := out["voices"].([]any)
+		ids := make([]string, 0, len(voices))
+		for _, v := range voices {
+			sv, _ := v.(string)
+			ids = append(ids, sv)
+		}
+		return map[string]any{"ids": ids}
+	}
+
+	out := get()
+	if gotKey != "Bearer srv-key" {
+		t.Errorf("auth = %q, want Bearer srv-key", gotKey)
+	}
+	if fmt.Sprint(out["ids"]) != "[af_heart af_bella]" {
+		t.Errorf("voices = %v, want [af_heart af_bella]", out["ids"])
+	}
+
+	mode = "objects"
+	out = get()
+	if fmt.Sprint(out["ids"]) != "[af_heart bf_emma]" {
+		t.Errorf("voices = %v, want [af_heart bf_emma]", out["ids"])
+	}
+
+	// upstream failure keeps the browser fallback
+	mode = "empty"
+	s.cfg.ttsURL = kokoro.URL + "/missing"
+	out = get()
+	if fmt.Sprint(out["ids"]) != "[]" {
+		t.Errorf("voices = %v, want [] on failure", out["ids"])
 	}
 }

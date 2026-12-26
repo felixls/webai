@@ -49,7 +49,7 @@ function uid() {
 // ---------------------------------------------------------------- state
 
 const settings = Object.assign(
-  { engineUrl: "", apiKey: "", model: "", systemPrompt: "", temperature: "", maxTokens: "", thinking: "", webTools: true, theme: "dark", speak: false, ttsEngine: "browser", ttsKey: "", sttEngine: "browser", sttUrl: "" },
+  { engineUrl: "", apiKey: "", model: "", systemPrompt: "", temperature: "", maxTokens: "", thinking: "", webTools: true, theme: "dark", speak: false, ttsEngine: "browser", ttsKey: "", ttsVoice: "", sttEngine: "browser", sttUrl: "" },
   store.get("webai.settings", {})
 );
 let convos = store.get("webai.convos", []);
@@ -61,7 +61,7 @@ let currentId = store.get("webai.currentId", null);
 // for once. Bump the version when the rewrite changes: older entries were
 // stored by a fallback that could not tell success from failure, and are
 // dropped instead of being read as if they were narrations.
-const NARRATION_VERSION = 2;
+const NARRATION_VERSION = 3;
 const narratedCache = new Map(); // message uid -> narration text for read aloud
 for (const [k, v] of Object.entries(store.get("webai.narrated", {}))) {
   if (v && typeof v === "object" && v.v === NARRATION_VERSION && typeof v.text === "string") {
@@ -118,10 +118,13 @@ function msgUid(msg) {
 }
 
 // Strips markdown so an answer sounds natural when read aloud. Code fences
-// keep their content; links keep their text.
+// keep their content; links keep their text. SVG charts are dropped: they
+// are visual, and their labels and coordinates read badly aloud.
 function speakableText(md) {
   let s = md;
-  s = s.replace(/```[^\n`]*\n?([\s\S]*?)(?:```|$)/g, "\n$1\n");
+  s = s.replace(/```([^\n`]*)\n?([\s\S]*?)(?:```|$)/g, (_m, lang, body) =>
+    isSvgCode(body, lang) ? "\n" : "\n" + body + "\n"
+  );
   s = s.replace(/`([^`]+)`/g, "$1");
   s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
   s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
@@ -201,10 +204,13 @@ function speakBrowser(chunks, done, alive, onStart) {
 async function ttsParagraph(text) {
   const headers = { "Content-Type": "application/json" };
   if (settings.ttsKey) headers["X-Web-Tts-Key"] = settings.ttsKey;
+  const body = { text };
+  const voice = (settings.ttsVoice || "").trim();
+  if (voice) body.voice = voice; // the server falls back to af_heart when empty
   const res = await fetch("/api/tts", {
     method: "POST",
     headers,
-    body: JSON.stringify({ text }),
+    body: JSON.stringify(body),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
@@ -2083,6 +2089,7 @@ $("#open-settings").addEventListener("click", () => {
   $("#set-speak").checked = settings.speak === true;
   $("#set-tts-engine").value = settings.ttsEngine === "kokoro" ? "kokoro" : "browser";
   $("#set-tts-key").value = settings.ttsKey;
+  $("#set-tts-voice").value = settings.ttsVoice || "";
   $("#set-stt-engine").value = settings.sttEngine === "wyoming" ? "wyoming" : "browser";
   $("#set-stt-url").value = settings.sttUrl || "";
   updateTtsKeyState();
@@ -2090,10 +2097,90 @@ $("#open-settings").addEventListener("click", () => {
   settingsDialog.showModal();
 });
 
-// the kokoro key only matters when kokoro is the read-aloud engine
+// the kokoro key and voice only matter when kokoro is the read-aloud engine
 function updateTtsKeyState() {
-  $("#set-tts-key-label").hidden = $("#set-tts-engine").value !== "kokoro";
+  const kokoro = $("#set-tts-engine").value === "kokoro";
+  $("#set-tts-key-label").hidden = !kokoro;
+  $("#set-tts-voice-label").hidden = !kokoro;
+  if (kokoro) loadKokoroVoices();
 }
+
+// The voice list comes from the kokoro server so installs with custom voices
+// see them; KOKORO_FALLBACK_VOICES is only used when the fetch fails.
+// Fetched once per session — the voice list rarely changes.
+const KOKORO_FALLBACK_VOICES = [
+  "af_heart", "af_bella", "af_nicole", "af_sarah", "af_sky",
+  "am_adam", "am_michael", "am_fenrir", "am_liam",
+  "bf_emma", "bf_isabella", "bf_lily",
+  "bm_daniel", "bm_finn", "bm_george", "bm_lewis",
+];
+let kokoroVoices = null;
+let kokoroVoicesLoaded = false;
+async function loadKokoroVoices() {
+  if (kokoroVoicesLoaded) return;
+  kokoroVoicesLoaded = true;
+  try {
+    const headers = {};
+    if (settings.ttsKey) headers["X-Web-Tts-Key"] = settings.ttsKey;
+    const res = await fetch("/api/tts/voices", { headers });
+    if (!res.ok) return;
+    const j = await res.json().catch(() => ({}));
+    const voices = (j.voices || []).filter((v) => typeof v === "string" && v);
+    if (voices.length) {
+      kokoroVoices = voices;
+      renderVoiceList(); // refresh if the list is open
+    }
+  } catch {
+    // keep the fallback list
+  }
+}
+
+// Voice picker: a filtered dropdown over the kokoro voices. Typing any other
+// name is fine too — the input value is what gets used, the list only helps.
+function renderVoiceList() {
+  const input = $("#set-tts-voice");
+  const list = $("#kokoro-voice-list");
+  if (!input || !list || list.hidden) return;
+  const q = input.value.trim().toLowerCase();
+  const voices = (kokoroVoices || KOKORO_FALLBACK_VOICES).filter((v) => !q || v.toLowerCase().includes(q));
+  list.textContent = "";
+  for (const v of voices) {
+    const o = document.createElement("div");
+    o.className = "combo-item";
+    o.setAttribute("role", "option");
+    o.textContent = v;
+    o.addEventListener("mousedown", (e) => { // mousedown so it beats blur
+      e.preventDefault();
+      input.value = v;
+      hideVoiceList();
+    });
+    list.append(o);
+  }
+  if (!voices.length) {
+    const empty = document.createElement("div");
+    empty.className = "combo-item combo-empty";
+    empty.textContent = q ? "no match — Enter uses \u201c" + input.value.trim() + "\u201d" : "no voices found";
+    list.append(empty);
+  }
+}
+
+function showVoiceList() {
+  $("#kokoro-voice-list").hidden = false;
+  $("#set-tts-voice").setAttribute("aria-expanded", "true");
+  renderVoiceList();
+}
+
+function hideVoiceList() {
+  $("#kokoro-voice-list").hidden = true;
+  $("#set-tts-voice").setAttribute("aria-expanded", "false");
+}
+
+$("#set-tts-voice").addEventListener("focus", showVoiceList);
+$("#set-tts-voice").addEventListener("input", showVoiceList);
+$("#set-tts-voice").addEventListener("blur", hideVoiceList);
+$("#set-tts-voice").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") hideVoiceList();
+});
 
 // the wyoming URL only matters when wyoming is the speech-to-text engine
 function updateSttUrlState() {
@@ -2114,6 +2201,7 @@ settingsDialog.addEventListener("close", () => {
   settings.speak = $("#set-speak").checked;
   settings.ttsEngine = $("#set-tts-engine").value === "kokoro" ? "kokoro" : "browser";
   settings.ttsKey = $("#set-tts-key").value.trim();
+  settings.ttsVoice = $("#set-tts-voice").value.trim();
   settings.sttEngine = $("#set-stt-engine").value === "wyoming" ? "wyoming" : "browser";
   settings.sttUrl = $("#set-stt-url").value.trim();
   updateMicState();

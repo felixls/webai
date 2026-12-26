@@ -122,6 +122,13 @@
         <input id="set-tts-key" type="password" placeholder="needed for Kokoro" autocomplete="off">
       </label>
     </div>
+    <div class="field combo" id="set-tts-voice-label">
+      <label for="set-tts-voice">Kokoro voice
+        <input id="set-tts-voice" type="text" placeholder="af_heart (default)" autocomplete="off"
+               role="combobox" aria-expanded="false" aria-controls="kokoro-voice-list">
+      </label>
+      <div class="combo-list" id="kokoro-voice-list" role="listbox" hidden></div>
+    </div>
     <div class="row">
       <label>Speech-to-text engine
         <select id="set-stt-engine">

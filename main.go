@@ -39,6 +39,7 @@ func (srv *server) mux(web fs.FS) *http.ServeMux {
 	mux.HandleFunc("POST /api/followups", srv.handleFollowups)
 	mux.HandleFunc("POST /api/chat", srv.handleChat)
 	mux.HandleFunc("POST /api/tts", srv.handleTTS)
+	mux.HandleFunc("GET /api/tts/voices", srv.handleTTSVoices)
 	mux.HandleFunc("POST /api/stt", srv.handleSTT)
 	mux.HandleFunc("POST /api/narrate", srv.handleNarrate)
 	return mux
