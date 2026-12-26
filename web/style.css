@@ -58,7 +58,15 @@ body {
   line-height: 1.5;
 }
 
-#app { display: flex; height: 100dvh; }
+#app {
+  display: flex;
+  height: 100vh;
+}
+@supports (height: 100dvh) {
+  #app {
+    height: var(--app-height, 100dvh);
+  }
+}
 
 button, input, textarea { font: inherit; }
 

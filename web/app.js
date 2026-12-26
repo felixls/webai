@@ -2020,7 +2020,9 @@ function autoGrow() {
   // scrollHeight excludes the border; box-sizing is border-box, add it back
   const h = el.scrollHeight + (el.offsetHeight - el.clientHeight);
   // grow with the content; cap at 60vh so huge pastes do not swallow the chat
-  el.style.height = Math.min(h, Math.floor(window.innerHeight * 0.6)) + "px";
+  // prefer visualViewport.height (updates live during pull-to-refresh)
+  const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  el.style.height = Math.min(h, Math.floor(vh * 0.6)) + "px";
 }
 
 function applyTheme() {
@@ -2262,6 +2264,27 @@ function init() {
   renderChat();
   loadModels();
   loadCaps();
+
+  // keep the composer visible when Chrome resizes the viewport
+  // (pull-to-refresh, URL bar show/hide, keyboard, etc.)
+  //
+  // 100dvh is based on the *initial* viewport size (URL bar hidden = largest).
+  // When Chrome reveals the URL bar (pull-to-refresh), the visual viewport
+  // shrinks but the layout viewport stays at the large size, so #app extends
+  // below the visible area and the composer gets clipped.
+  //
+  // Fix: set --app-height to the *current* visual viewport height so the
+  // layout always fits inside what the user can actually see.
+  function syncAppHeight() {
+    const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    document.documentElement.style.setProperty("--app-height", h + "px");
+  }
+  syncAppHeight();
+  window.addEventListener("resize", syncAppHeight);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", syncAppHeight);
+  }
+
   fetch("/api/config")
     .then((r) => r.json())
     .then((cfg) => {
