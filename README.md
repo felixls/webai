@@ -72,6 +72,7 @@ Open http://localhost:8090.
 | `-search` | `WEBAI_SEARCH_URL` | empty | search API used by the web tools; empty disables them |
 | `-tts` | `WEBAI_TTS_URL` | empty | kokoro TTS base URL used for read-aloud responses |
 | `-tts-key` | `WEBAI_TTS_KEY` | empty | API key for the kokoro TTS server |
+| `-stt` | `WEBAI_STT_URL` | empty | wyoming STT server `host:port` used for speech-to-text |
 
 ## API key
 
@@ -92,6 +93,8 @@ per browser; empty values fall back to the server defaults.
 | POST | `/api/chat` | chat completions, streamed, proxied from `<engine>/chat/completions` |
 | POST | `/api/followups` | `{messages}` in, `{followups: [...]}` out: asks the engine for short follow-up questions shown as clickable chips |
 | POST | `/api/tts` | `{text}` in, mp3 out: read-aloud responses, proxied from `<tts>/audio/speech` (kokoro) |
+| POST | `/api/stt` | WAV in, `{text}` out: dictation, transcribed by a wyoming STT server (`-stt`; `X-Web-Stt-Url` overrides per request) |
+| POST | `/api/narrate` | `{text}` in, `{text, narrated}` out: asks the engine for a spoken-friendly rewrite of an answer (numbers, slash words and symbols written out); used by read aloud, failures answer with the original text and `narrated: false` |
 
 Engine-specific body fields (`top_k`, `min_p`, ...) pass through untouched;
 the proxy only adds `tools` and appends messages when the tool loop runs.
@@ -140,9 +143,23 @@ chat template does not support tools: turn the toggle off.
   left. Context left needs the context size, which llama-server exposes via
   `/props` (`n_ctx`); other engines just skip that part.
 - Settings: engine URL, API key, system prompt, temperature, max tokens.
+- Dictation: the mic button records and shows a live voice wave in the input
+  card; stop manually (click again) or automatically (browser engine stops on
+  silence, wyoming engine after trailing silence or a 2 minute cap). The
+  transcript is appended to the input so it can be edited before sending.
+  Two engines, switchable in Settings: the browser's Web Speech API (the
+  default, with live interim results) or a wyoming STT server (`-stt` /
+  `WEBAI_STT_URL`, URL overridable per browser). Browsers without Web
+  Speech, and recordings the browser engine cannot transcribe (its speech
+  service ending without text), fall back to the wyoming server.
 - Read aloud: a speak button on every AI answer, using the browser's TTS by
   default or kokoro (`-tts` / `WEBAI_TTS_URL`, key via `-tts-key` /
   `WEBAI_TTS_KEY` or the Settings dialog); optional auto read-aloud toggle.
+  Before speaking, the answer is sent through the engine once (`/api/narrate`)
+  for a spoken-friendly rewrite - numbers, slash-separated words and symbols
+  written the way they are read aloud. The rewrite is cached per message;
+  a failed rewrite is read as the original text but not cached, so the next
+  read-aloud retries it.
 - Markdown rendering with code blocks and copy buttons, dark/light theme.
 - Code blocks are syntax highlighted with a vendored highlight.js (~38 common
   languages: go, python, js/ts, rust, c/c++, java, sql, bash, json, yaml...).

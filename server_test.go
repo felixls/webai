@@ -527,3 +527,77 @@ func TestTTSProxy(t *testing.T) {
 		t.Errorf("empty text status = %d, want 400", rec.Code)
 	}
 }
+
+func TestNarrate(t *testing.T) {
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("path = %q, want /v1/chat/completions", r.URL.Path)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		if len(msgs) != 1 {
+			t.Errorf("messages = %d, want 1 flattened prompt", len(msgs))
+		}
+		if body["stream"] != false {
+			t.Errorf("stream = %v, want false", body["stream"])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"The server has three point five gigabytes of memory and supports read or write access."}}]}`)
+	}))
+	defer engine.Close()
+
+	s := testServer(engine.URL)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/narrate", strings.NewReader(`{"model":"m1","text":"The server has 3.5GB of memory and supports read/write access."}`))
+	rec := httptest.NewRecorder()
+	s.handleNarrate(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var got struct {
+		Text     string `json:"text"`
+		Narrated bool   `json:"narrated"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got.Text, "three point five") {
+		t.Errorf("narrated text = %q, want it rewritten", got.Text)
+	}
+	if !got.Narrated {
+		t.Errorf("narrated = false, want true on engine success")
+	}
+
+	// empty text answers with empty text, engine untouched
+	req = httptest.NewRequest(http.MethodPost, "/api/narrate", strings.NewReader(`{"text":"  "}`))
+	rec = httptest.NewRecorder()
+	s.handleNarrate(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `"text":""`) || !strings.Contains(rec.Body.String(), `"narrated":false`) {
+		t.Errorf("body = %s, want empty text and narrated false", rec.Body.String())
+	}
+
+	// engine failure answers with the original text but narrated=false, so
+	// the browser reads it aloud without caching it as a successful narration
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer down.Close()
+	s.cfg.engine = down.URL
+	req = httptest.NewRequest(http.MethodPost, "/api/narrate", strings.NewReader(`{"text":"The server has 3.5GB of memory."}`))
+	rec = httptest.NewRecorder()
+	s.handleNarrate(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Text != "The server has 3.5GB of memory." || got.Narrated {
+		t.Errorf("body = %+v, want original text with narrated false", got)
+	}
+}

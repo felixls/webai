@@ -39,6 +39,8 @@ func (srv *server) mux(web fs.FS) *http.ServeMux {
 	mux.HandleFunc("POST /api/followups", srv.handleFollowups)
 	mux.HandleFunc("POST /api/chat", srv.handleChat)
 	mux.HandleFunc("POST /api/tts", srv.handleTTS)
+	mux.HandleFunc("POST /api/stt", srv.handleSTT)
+	mux.HandleFunc("POST /api/narrate", srv.handleNarrate)
 	return mux
 }
 
@@ -49,6 +51,7 @@ type config struct {
 	searchURL string
 	ttsURL    string
 	ttsKey    string
+	sttURL    string
 }
 
 func envOr(key, def string) string {
@@ -66,6 +69,7 @@ func main() {
 	flag.StringVar(&cfg.searchURL, "search", envOr("WEBAI_SEARCH_URL", ""), "search API base URL, used by the web_search and web_fetch tools (empty disables web tools)")
 	flag.StringVar(&cfg.ttsURL, "tts", envOr("WEBAI_TTS_URL", ""), "kokoro TTS base URL used by read-aloud responses")
 	flag.StringVar(&cfg.ttsKey, "tts-key", envOr("WEBAI_TTS_KEY", ""), "API key for the kokoro TTS server")
+	flag.StringVar(&cfg.sttURL, "stt", envOr("WEBAI_STT_URL", ""), "wyoming STT server host:port used for speech-to-text")
 	flag.Parse()
 
 	srv := &server{cfg: cfg, client: newHTTPClient()}

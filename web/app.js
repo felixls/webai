@@ -49,7 +49,7 @@ function uid() {
 // ---------------------------------------------------------------- state
 
 const settings = Object.assign(
-  { engineUrl: "", apiKey: "", model: "", systemPrompt: "", temperature: "", maxTokens: "", thinking: "", webTools: true, theme: "dark", speak: false, ttsEngine: "browser", ttsKey: "" },
+  { engineUrl: "", apiKey: "", model: "", systemPrompt: "", temperature: "", maxTokens: "", thinking: "", webTools: true, theme: "dark", speak: false, ttsEngine: "browser", ttsKey: "", sttEngine: "browser", sttUrl: "" },
   store.get("webai.settings", {})
 );
 let convos = store.get("webai.convos", []);
@@ -57,6 +57,17 @@ let convos = store.get("webai.convos", []);
 // when a search API is configured there.
 let hasSearch = false;
 let currentId = store.get("webai.currentId", null);
+// Narrations are cached per message uid so a rewritten answer is only asked
+// for once. Bump the version when the rewrite changes: older entries were
+// stored by a fallback that could not tell success from failure, and are
+// dropped instead of being read as if they were narrations.
+const NARRATION_VERSION = 2;
+const narratedCache = new Map(); // message uid -> narration text for read aloud
+for (const [k, v] of Object.entries(store.get("webai.narrated", {}))) {
+  if (v && typeof v === "object" && v.v === NARRATION_VERSION && typeof v.text === "string") {
+    narratedCache.set(k, v.text);
+  }
+}
 let activeStream = null; // { controller }
 let keyRetry = null;
 let capsLevels = []; // reasoning_effort levels the engine advertises
@@ -66,6 +77,45 @@ let ctxSize = 0; // context window size, when the engine reports one
 
 let speakCtl = null; // { idx, stop() } for the message currently read aloud
 let speakToken = 0; // guards async kokoro fetches against stop/re-speak
+
+// Asks the engine for a spoken-friendly version of the text (numbers, slash
+// words and symbols written out). Returns null when the engine failed (the
+// server marks it with narrated=false) so the caller reads the original
+// text instead and does not cache the failure; the next speak retries.
+async function narrateText(text, token) {
+  const headers = { "Content-Type": "application/json" };
+  Object.assign(headers, engineHeaders());
+  const body = { text };
+  const model = modelValue();
+  if (model) body.model = model;
+  const res = await fetch("/api/narrate", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const j = await res.json().catch(() => ({}));
+  const out = (j.text || "").trim();
+  if (!out || j.narrated === false || token !== speakToken) return null;
+  return out;
+}
+
+// The text to read for a message: the cached narration when there is one,
+// otherwise the plain markdown-derived text.
+function speakableFor(msg) {
+  const md = speakableText(messageView(msg).content);
+  const n = msg.uid ? narratedCache.get(msg.uid) : null;
+  return n || md;
+}
+
+// Messages persisted before uids existed get one lazily; returns the uid.
+function msgUid(msg) {
+  if (!msg.uid) {
+    msg.uid = uid();
+    persist();
+  }
+  return msg.uid;
+}
 
 // Strips markdown so an answer sounds natural when read aloud. Code fences
 // keep their content; links keep their text.
@@ -288,8 +338,26 @@ async function speakAt(idx) {
   const convo = currentConvo();
   const msg = convo && convo.messages[idx];
   if (!msg || msg.role !== "assistant") return;
-  const text = speakableText(messageView(msg).content);
-  if (!text) return;
+  let text = speakableFor(msg);
+  if (!text) {
+    showNotice("Nothing to read aloud.");
+    return;
+  }
+  msgUid(msg); // messages persisted before uids existed get one now
+  // second run of the answer through the LLM for a spoken version; while it
+  // runs the button acts as stop and the original text is the fallback
+  if (!narratedCache.has(msg.uid)) {
+    const ctl = { idx, chunk: "", stop: () => {} };
+    speakCtl = ctl;
+    updateSpeakButtons();
+    const n = await narrateText(text, token).catch(() => null);
+    if (token !== speakToken) return; // stopped or re-spoken meanwhile
+    if (n) {
+      narratedCache.set(msg.uid, n);
+      persist();
+      text = n;
+    }
+  }
   if (settings.ttsEngine === "kokoro") {
     const paras = splitParagraphs(text);
     const ctl = { idx, chunk: paras[0] || "", stop: () => {} };
@@ -333,6 +401,10 @@ function saveSettings() {
 function persist() {
   store.set("webai.convos", convos);
   store.set("webai.currentId", currentId);
+  store.set(
+    "webai.narrated",
+    Object.fromEntries([...narratedCache].map(([k, v]) => [k, { v: NARRATION_VERSION, text: v }])),
+  );
 }
 
 function currentConvo() {
@@ -440,6 +512,477 @@ function renderAttachments() {
   });
   strip.hidden = attachments.length === 0;
 }
+
+// -------------------------------------------------------- speech to text
+
+// Dictation: the mic button records and shows a live wave in the input
+// card (OpenWebUI style). Two engines:
+// - browser: the Web Speech API transcribes live (interim results shown in
+//   the strip) and stops by itself on silence;
+// - wyoming: the recording is buffered, then sent to the server's
+//   /api/stt endpoint (Wyoming protocol TCP) for transcription. Stops on
+//   trailing silence or after a hard cap.
+// The audio is buffered for both engines: when the browser engine ends
+// without text (the speech service gives up early, no-speech errors, ...),
+// the recording is transcribed by the wyoming server instead. In both
+// cases the transcript is appended to the input, ready to edit.
+
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+const MIC_ICON =
+  '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>';
+const MIC_STOP_ICON =
+  '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
+
+const WAVE_BARS = 48;
+const WAVE_SPEECH_RMS = 0.04; // level above which we count as "speech"
+const WAVE_SILENCE_MS = 5000; // auto-stop after this much trailing silence (wyoming)
+const WAVE_IDLE_MS = 8000; // stop when nothing was ever heard (dead mic)
+const WAVE_MAX_MS = 120000; // hard cap on one recording
+
+let stt = null; // active dictation state, null when idle
+
+// The server's default wyoming URL, reported by /api/config.
+let serverSttUrl = "";
+
+// The effective wyoming URL: the per-browser override, else the server
+// default. Empty when neither is set.
+function sttWyomingUrl() {
+  return (settings.sttUrl || serverSttUrl).trim();
+}
+
+// Wyoming only when selected and actually reachable; otherwise the browser
+// engine (and plain wyoming as the last resort).
+function sttEngineName() {
+  if (settings.sttEngine === "wyoming" && sttWyomingUrl()) return "wyoming";
+  return SpeechRec ? "browser" : "wyoming";
+}
+
+// Dictation is only possible with a usable engine: the browser's Web
+// Speech API, or a wyoming server (browser URL or the server default).
+// With neither, the mic is hidden.
+function sttAvailable() {
+  return !!SpeechRec || !!sttWyomingUrl();
+}
+
+function updateMicState() {
+  $("#mic").hidden = !sttAvailable();
+}
+
+async function startStt() {
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (err) {
+    showNotice("Microphone unavailable: " + (err.message || err));
+    return;
+  }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AC();
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 512;
+  ctx.createMediaStreamSource(stream).connect(analyser);
+
+  stt = {
+    engine: sttEngineName(),
+    stream,
+    ctx,
+    analyser,
+    levels: new Array(WAVE_BARS).fill(0),
+    buf: new Uint8Array(analyser.fftSize),
+    recorder: null,
+    recognition: null,
+    finalText: "",
+    interimText: "",
+    maxRms: 0,
+    startedAt: performance.now(),
+    lastSpoke: 0,
+    spoken: false,
+    raf: 0,
+  };
+
+  $("#rec-strip").hidden = false;
+  $("#input").hidden = true;
+  $("#rec-text").textContent = "";
+  $("#rec-hint").textContent = "listening\u2026 click the mic to stop";
+  $("#mic").classList.add("recording");
+  $("#mic").innerHTML = MIC_STOP_ICON;
+  $("#mic").title = "Stop dictation";
+
+  // Buffer the audio for every engine: wyoming needs it anyway, and the
+  // browser engine falls back to it when Web Speech returns nothing.
+  stt.recorder = recordPcm(stream);
+
+  if (stt.engine === "browser") startRecognition(stt);
+
+  stt.raf = requestAnimationFrame(drawSttWave);
+}
+
+// Starts Web Speech recognition. Recognition ending is only acted on when
+// it produced text (silence after real speech): Chrome also ends it early
+// with no-speech/network errors, and those are not fatal — the wave's
+// auto-stop rules keep the recording alive and the wyoming server
+// transcribes the buffered audio when there is no transcript.
+function startRecognition(s) {
+  const rec = new SpeechRec();
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.lang = navigator.language || "en-US";
+  rec.onresult = (e) => {
+    if (!stt || stt.recognition !== rec) return;
+    let interim = "";
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) stt.finalText += r[0].transcript;
+      else interim += r[0].transcript;
+    }
+    stt.interimText = interim;
+    $("#rec-text").textContent = (stt.finalText + " " + interim).trim();
+  };
+  rec.onerror = (e) => {
+    if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+      showNotice("Speech recognition blocked: " + e.error);
+    }
+  };
+  rec.onend = () => {
+    if (!stt || stt.recognition !== rec) return;
+    stt.recognition = null;
+    const text = (stt.finalText + " " + stt.interimText).trim();
+    if (text) finishStt();
+  };
+  s.recognition = rec;
+  try {
+    rec.start();
+  } catch {
+    // already running; ignore
+  }
+}
+
+// Draws the rolling wave and applies the auto-stop rules: trailing
+// silence (both engines, the browser one more leniently since the speech
+// service normally ends recognition itself), a dead-mic idle stop and the
+// hard cap.
+function drawSttWave() {
+  if (!stt) return;
+  const a = stt.analyser;
+  a.getByteTimeDomainData(stt.buf);
+  let sum = 0;
+  for (let i = 0; i < stt.buf.length; i++) {
+    const v = (stt.buf[i] - 128) / 128;
+    sum += v * v;
+  }
+  const rms = Math.sqrt(sum / stt.buf.length);
+  stt.levels.push(rms);
+  stt.levels.shift();
+  if (rms > stt.maxRms) stt.maxRms = rms;
+
+  const now = performance.now();
+  if (rms > WAVE_SPEECH_RMS) {
+    stt.spoken = true;
+    stt.lastSpoke = now;
+  }
+  const quiet = now - (stt.spoken ? stt.lastSpoke : stt.startedAt);
+  if (stt.engine === "wyoming") {
+    if (stt.spoken && quiet > WAVE_SILENCE_MS) {
+      finishStt();
+      return;
+    }
+  } else {
+    // browser engine: when the speech service stays silent (broken or
+    // missing service) the level-based rules still stop the recording;
+    // a mic that never picks up sound stops early via the idle rule.
+    if (stt.spoken && quiet > WAVE_SILENCE_MS * 1.5) {
+      finishStt();
+      return;
+    }
+    if (!stt.spoken && now - stt.startedAt > WAVE_IDLE_MS) {
+      finishStt();
+      return;
+    }
+  }
+  if (now - stt.startedAt > WAVE_MAX_MS) {
+    finishStt();
+    return;
+  }
+
+  const canvas = $("#rec-wave");
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
+  const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const g = canvas.getContext("2d");
+  g.clearRect(0, 0, w, h);
+  g.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#6f8ff5";
+  const barW = w / WAVE_BARS;
+  for (let i = 0; i < WAVE_BARS; i++) {
+    const lvl = Math.max(0.05, Math.min(1, stt.levels[i] * 3.5));
+    const bh = lvl * h;
+    g.fillRect(i * barW + barW * 0.25, (h - bh) / 2, barW * 0.5, bh);
+  }
+  stt.raf = requestAnimationFrame(drawSttWave);
+}
+
+function closeAudioCtx(ctx) {
+  if (ctx && ctx.close) ctx.close().catch(() => {});
+}
+
+function hideRecStrip() {
+  $("#rec-strip").hidden = true;
+  $("#input").hidden = false;
+  autoGrow();
+}
+
+async function finishStt() {
+  if (!stt) return;
+  const s = stt;
+  stt = null;
+  if (s.raf) cancelAnimationFrame(s.raf);
+  s.stream.getTracks().forEach((t) => t.stop());
+  $("#mic").classList.remove("recording");
+  $("#mic").innerHTML = MIC_ICON;
+  $("#mic").title = "Dictate";
+
+  if (s.engine === "browser") {
+    if (s.recognition) {
+      try {
+        s.recognition.stop();
+      } catch {
+        // already stopped
+      }
+    }
+    const text = (s.finalText + " " + s.interimText).trim();
+    if (text) {
+      closeAudioCtx(s.ctx);
+      hideRecStrip();
+      appendTranscript(text);
+      return;
+    }
+    // the speech service produced nothing: keep the strip up and fall
+    // back to the wyoming server below, unless the mic never picked up
+    // sound at all (then there is nothing to transcribe)
+    if (s.maxRms < WAVE_SPEECH_RMS) {
+      closeAudioCtx(s.ctx);
+      hideRecStrip();
+      showNotice("No speech recognized.");
+      return;
+    }
+  }
+
+  // browser engine without a transcript: a server round trip is only
+  // worth it when a wyoming URL exists; otherwise nothing was spoken
+  if (!sttWyomingUrl()) {
+    closeAudioCtx(s.ctx);
+    hideRecStrip();
+    showNotice("No speech recognized.");
+    return;
+  }
+
+  // wyoming engine, or the browser engine without a transcript: stop the
+  // recorder, get 16 kHz mono PCM and transcribe server-side
+  s.recorder.stop();
+  // give the recorder a moment to flush (the worklet path delivers on
+  // message, the MediaRecorder path resolves in result())
+  await new Promise((r) => setTimeout(r, 250));
+  closeAudioCtx(s.ctx);
+  $("#rec-text").textContent = "";
+  $("#rec-hint").textContent = "transcribing\u2026";
+  try {
+    let wav;
+    const pcm = await s.recorder.result();
+    if (pcm) {
+      wav = pcm16ToWav(pcm);
+    } else {
+      // last resort: decode whatever MediaRecorder captured
+      const blob = s.recorder.blob();
+      if (!blob) throw new Error("no audio recorded");
+      wav = encodeWav(await decodeTo16k(blob));
+    }
+    const text = await postStt(wav);
+    hideRecStrip();
+    if (text) appendTranscript(text);
+    else showNotice("No speech recognized.");
+  } catch (err) {
+    hideRecStrip();
+    showNotice("Transcription failed: " + (err.message || err));
+  }
+}
+
+// Records one engine's audio as 16 kHz mono PCM16 chunks. MediaRecorder's
+// compressed blob is decoded afterwards; on browsers where that fails
+// (Safari cannot decode its own WebM/Opus recording) an AudioWorklet taps
+// the stream directly instead.
+function recordPcm(stream) {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AC({ sampleRate: 16000 });
+  const source = ctx.createMediaStreamSource(stream);
+  const chunks = [];
+
+  // fallback path: MediaRecorder + decodeAudioData on stop
+  let rec = null;
+  const recChunks = [];
+  try {
+    rec = new MediaRecorder(stream);
+    rec.ondataavailable = (e) => {
+      if (e.data && e.data.size) recChunks.push(e.data);
+    };
+    rec.start();
+  } catch {
+    rec = null;
+  }
+
+  const api = {
+    ctx,
+    chunks,
+    stop: () => {
+      if (rec && rec.state !== "inactive") {
+        try {
+          rec.stop();
+        } catch {
+          // already stopped
+        }
+      }
+    },
+    // Resolves the recorded audio as 16 kHz mono PCM16, or null when
+    // neither capture path produced anything.
+    result: () => {
+      if (chunks.length) {
+        const total = chunks.reduce((n, c) => n + c.length, 0);
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) {
+          out.set(c, off);
+          off += c.length;
+        }
+        return out;
+      }
+      return null;
+    },
+    // The compressed MediaRecorder blob, for the decodeAudioData fallback.
+    blob: () => (recChunks.length ? new Blob(recChunks, { type: (rec && rec.mimeType) || "audio/webm" }) : null),
+  };
+
+  // preferred path: raw PCM straight from the stream
+  if (ctx.audioWorklet && ctx.audioWorklet.addModule) {
+    ctx.audioWorklet
+      .addModule(URL.createObjectURL(new Blob([PCM_WORKLET_SRC], { type: "text/javascript" })))
+      .then(() => {
+        const node = new AudioWorkletNode(ctx, "pcm-collector");
+        node.port.onmessage = (e) => chunks.push(new Uint8Array(e.data));
+        source.connect(node);
+      })
+      .catch(() => {
+        // worklet failed; the MediaRecorder fallback still works
+      });
+  }
+
+  return api;
+}
+
+// Decodes a compressed blob and resamples it to 16 kHz mono float samples.
+async function decodeTo16k(blob) {
+  const ab = await blob.arrayBuffer();
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AC();
+  let audio;
+  try {
+    audio = await ctx.decodeAudioData(ab);
+  } finally {
+    closeAudioCtx(ctx);
+  }
+  return resampleTo16k(audio);
+}
+
+// Renders any AudioBuffer through a 16 kHz mono OfflineAudioContext and
+// returns its float samples.
+async function resampleTo16k(audio) {
+  const frames = Math.max(1, Math.ceil(audio.duration * 16000));
+  const oc = new OfflineAudioContext(1, frames, 16000);
+  const src = oc.createBufferSource();
+  src.buffer = audio;
+  src.connect(oc.destination);
+  src.start();
+  const rendered = await oc.startRendering();
+  return rendered.getChannelData(0);
+}
+
+function encodeWav(samples) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buf);
+  const str = (off, s) => {
+    for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i));
+  };
+  str(0, "RIFF");
+  v.setUint32(4, 36 + samples.length * 2, true);
+  str(8, "WAVE");
+  str(12, "fmt ");
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); // PCM
+  v.setUint16(22, 1, true); // mono
+  v.setUint32(24, 16000, true);
+  v.setUint32(28, 32000, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  str(36, "data");
+  v.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    v.setInt16(44 + i * 2, Math.round(s * 32767), true);
+  }
+  return buf;
+}
+
+// Encodes float samples (-1..1) as a 16 kHz mono PCM16 WAV buffer.
+function pcm16ToWav(pcm) {
+  const n = Math.floor(pcm.length / 2);
+  const samples = new Float32Array(n);
+  const v = new DataView(pcm.buffer, pcm.byteOffset, pcm.length);
+  for (let i = 0; i < n; i++) samples[i] = v.getInt16(i * 2, true) / 32768;
+  return encodeWav(samples);
+}
+
+// AudioWorklet source: collects the mic stream as 16-bit PCM. The context
+// runs at 16 kHz, so no resampling is needed here.
+const PCM_WORKLET_SRC = `
+class PcmCollector extends AudioWorkletProcessor {
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || !input.length) return true;
+    const ch = input[0];
+    const out = new Int16Array(ch.length);
+    for (let i = 0; i < ch.length; i++) {
+      const s = Math.max(-1, Math.min(1, ch[i]));
+      out[i] = s < 0 ? s * 32768 : s * 32767;
+    }
+    this.port.postMessage(out.buffer, [out.buffer]);
+    return true;
+  }
+}
+registerProcessor("pcm-collector", PcmCollector);
+`;
+
+async function postStt(wav) {
+  const headers = { "Content-Type": "audio/wav" };
+  if (settings.sttUrl) headers["X-Web-Stt-Url"] = settings.sttUrl;
+  const res = await fetch("/api/stt", { method: "POST", headers, body: wav });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((data.error && data.error.message) || "HTTP " + res.status);
+  return (data.text || "").trim();
+}
+
+// The transcript lands in the input box: edit it freely, then send.
+function appendTranscript(text) {
+  const el = $("#input");
+  el.value = el.value.trim() ? el.value.trim() + " " + text : text;
+  autoGrow();
+  el.focus();
+}
+
+$("#mic").addEventListener("click", () => {
+  if (!stt) startStt();
+  else finishStt();
+});
 
 // -------------------------------------------------------------- markdown
 
@@ -1277,6 +1820,7 @@ function retryMessage(convo, idx) {
   msg.activity = null;
   msg.usage = null;
   msg.followups = null;
+  if (msg.uid) narratedCache.delete(msg.uid); // regenerate also redoes the narration
   msg.aborted = false;
   msg.elapsedMs = 0;
   msg.thoughtsOpen = false;
@@ -1291,7 +1835,7 @@ async function send() {
   if ((!text && !attachments.length) || activeStream) return;
 
   const convo = ensureConvo();
-  const userMsg = { role: "user", content: text };
+  const userMsg = { uid: uid(), role: "user", content: text };
   if (attachments.length) userMsg.images = attachments.slice();
   convo.messages.push(userMsg);
   if (!convo.title) convo.title = (text || "media").replace(/\s+/g, " ").slice(0, 48);
@@ -1304,7 +1848,7 @@ async function send() {
   autoGrow();
   hideNotice();
 
-  const msg = { role: "assistant", content: "", pending: true };
+  const msg = { uid: uid(), role: "assistant", content: "", pending: true };
   convo.messages.push(msg);
   renderChat();
   persist();
@@ -1338,7 +1882,7 @@ async function chat(convo, msg) {
       const data = await res.json().catch(() => ({}));
       convo.messages = convo.messages.filter((m) => m !== msg);
       askForKey(data.error && data.error.message, () => {
-        const m = { role: "assistant", content: "", pending: true };
+        const m = { uid: uid(), role: "assistant", content: "", pending: true };
         convo.messages.push(m);
         renderChat();
         chat(convo, m);
@@ -1537,7 +2081,10 @@ $("#open-settings").addEventListener("click", () => {
   $("#set-speak").checked = settings.speak === true;
   $("#set-tts-engine").value = settings.ttsEngine === "kokoro" ? "kokoro" : "browser";
   $("#set-tts-key").value = settings.ttsKey;
+  $("#set-stt-engine").value = settings.sttEngine === "wyoming" ? "wyoming" : "browser";
+  $("#set-stt-url").value = settings.sttUrl || "";
   updateTtsKeyState();
+  updateSttUrlState();
   settingsDialog.showModal();
 });
 
@@ -1546,7 +2093,13 @@ function updateTtsKeyState() {
   $("#set-tts-key-label").hidden = $("#set-tts-engine").value !== "kokoro";
 }
 
+// the wyoming URL only matters when wyoming is the speech-to-text engine
+function updateSttUrlState() {
+  $("#set-stt-url-label").hidden = $("#set-stt-engine").value !== "wyoming";
+}
+
 $("#set-tts-engine").addEventListener("change", updateTtsKeyState);
+$("#set-stt-engine").addEventListener("change", updateSttUrlState);
 
 settingsDialog.addEventListener("close", () => {
   if (settingsDialog.returnValue !== "save") return;
@@ -1559,6 +2112,9 @@ settingsDialog.addEventListener("close", () => {
   settings.speak = $("#set-speak").checked;
   settings.ttsEngine = $("#set-tts-engine").value === "kokoro" ? "kokoro" : "browser";
   settings.ttsKey = $("#set-tts-key").value.trim();
+  settings.sttEngine = $("#set-stt-engine").value === "wyoming" ? "wyoming" : "browser";
+  settings.sttUrl = $("#set-stt-url").value.trim();
+  updateMicState();
   const tsel = $("#set-thinking");
   const ttext = $("#set-thinking-text");
   if (tsel) settings.thinking = tsel.value;
@@ -1698,6 +2254,9 @@ $("#chat").addEventListener("click", (e) => {
 
 function init() {
   applyTheme();
+  updateMicState();
+  // ?autostt=1 starts dictation right away (handy for testing the wave)
+  if (location.search.includes("autostt")) startStt();
   currentId = null; // always open a fresh chat; old conversations stay in the sidebar
   renderSidebar();
   renderChat();
@@ -1709,6 +2268,9 @@ function init() {
       if (cfg.engine) $("#set-engine").placeholder = cfg.engine;
       if (cfg.hasKey) $("#set-key").placeholder = "using the server key";
       if (cfg.hasTtsKey) $("#set-tts-key").placeholder = "using the server key";
+      if (cfg.sttUrl) $("#set-stt-url").placeholder = cfg.sttUrl;
+      serverSttUrl = cfg.sttUrl || "";
+      updateMicState();
       hasSearch = !!cfg.hasSearch;
       const wt = $("#set-webtools");
       wt.disabled = !hasSearch;

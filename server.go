@@ -89,6 +89,7 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"hasSearch": strings.TrimSpace(s.cfg.searchURL) != "",
 		"ttsUrl":    s.cfg.ttsURL,
 		"hasTtsKey": s.cfg.ttsKey != "",
+		"sttUrl":    s.cfg.sttURL,
 	})
 }
 
@@ -373,6 +374,96 @@ func parseFollowups(content string) []string {
 		}
 	}
 	return cleanFollowups(lines)
+}
+
+// narrateReq is what the browser sends for the spoken version of an
+// answer: the original text plus the model to rewrite it with.
+type narrateReq struct {
+	Model string `json:"model"`
+	Text  string `json:"text"`
+}
+
+// handleNarrate asks the engine for a spoken-friendly version of an answer:
+// numbers spelled the way they are read, "slash" words split into words,
+// symbols written out. The on-screen answer is not touched. Best effort:
+// any failure answers with the original text unchanged and narrated=false,
+// so the browser does not cache it as a successful narration.
+func (s *server) handleNarrate(w http.ResponseWriter, r *http.Request) {
+	empty := map[string]any{"text": "", "narrated": false}
+	eng, err := s.resolveEngine(r)
+	if err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	var req narrateReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	answer := strings.TrimSpace(req.Text)
+	if answer == "" {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"model":  req.Model,
+		"stream": false,
+		"messages": []map[string]any{{
+			"role":    "user",
+			"content": narratePrompt(answer),
+		}},
+	})
+	if err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	erequest, err := http.NewRequestWithContext(r.Context(), http.MethodPost, eng.base+"/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	erequest.Header.Set("Content-Type", "application/json")
+	setAuth(erequest, eng.apiKey)
+
+	resp, err := s.client.Do(erequest)
+	if err != nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var data struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	out := answer
+	narrated := false
+	if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&data) == nil && len(data.Choices) > 0 {
+		if v := strings.TrimSpace(data.Choices[0].Message.Content); v != "" {
+			out = v
+			narrated = true
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"text": out, "narrated": narrated})
+}
+
+// narratePrompt builds the rewrite instruction. Only the answer itself is
+// sent, so slash words and symbols can only be spelled out from the answer.
+func narratePrompt(answer string) string {
+	var b strings.Builder
+	b.WriteString("Rewrite the text below so it sounds natural when read aloud by a speech synthesizer. Keep the same wording, language, order and meaning, and keep markdown so lists and code fences survive.\n\n")
+	b.WriteString("Rules:\n")
+	b.WriteString("- Write numbers, dates, units and symbols the way they are spoken, e.g. \"2024\" as \"twenty twenty-four\", \"3.5\" as \"three point five\", \"10%\" as \"ten percent\", \"5 km/h\" as \"five kilometres per hour\", \"42\" in a list as \"item forty-two\".\n")
+	b.WriteString("- Write slash-separated words out with \"or\" or \"and\": \"yes/no\" as \"yes or no\", \"read/write\" as \"read and write\", \"w/o\" as \"without\". Keep \"e.g.\" and \"etc.\".\n")
+	b.WriteString("- Spell out other symbols: \"&\" as \"and\", \"@\" as \"at\", \"#\" as \"number\" or \"pound\" depending on context.\n")
+	b.WriteString("- Do NOT expand code blocks, code, commands, URLs or file names; keep them as they are.\n")
+	b.WriteString("- No preamble, no explanation: reply with the rewritten text only.\n\n")
+	fmt.Fprintf(&b, "Text:\n%s", answer)
+	return b.String()
 }
 
 func stripFollowupBullet(line string) string {

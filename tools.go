@@ -173,8 +173,8 @@ func (s *server) runTool(r *http.Request, name string, args map[string]any) stri
 	}
 }
 
-// postSearchAPI calls the agent-search service, the same backend the pi
-// web-search and web-fetch tools use.
+// postSearchAPI calls the configured search service for the web_search and
+// web_fetch tools.
 func (s *server) postSearchAPI(r *http.Request, path string, payload map[string]any, timeout time.Duration) (map[string]any, error) {
 	base := strings.TrimRight(strings.TrimSpace(s.cfg.searchURL), "/")
 	if base == "" {
