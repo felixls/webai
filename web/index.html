@@ -100,6 +100,18 @@
       <div id="thinking-control"></div>
     </div>
     <label class="check"><input id="set-webtools" type="checkbox"> Web tools (search + fetch)</label>
+    <label class="check"><input id="set-speak" type="checkbox"> Read aloud new answers</label>
+    <div class="row">
+      <label>Read-aloud engine
+        <select id="set-tts-engine">
+          <option value="browser">Browser voice</option>
+          <option value="kokoro">Kokoro</option>
+        </select>
+      </label>
+      <label id="set-tts-key-label">Kokoro API key
+        <input id="set-tts-key" type="password" placeholder="needed for Kokoro" autocomplete="off">
+      </label>
+    </div>
     <p class="hint">Web tools need a search API on the server (<code>-search</code>). Engine URL and API key override the server defaults and are kept in this browser only.</p>
     <div class="dialog-actions">
       <button value="cancel" class="btn ghost">Cancel</button>

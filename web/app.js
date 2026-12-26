@@ -49,7 +49,7 @@ function uid() {
 // ---------------------------------------------------------------- state
 
 const settings = Object.assign(
-  { engineUrl: "", apiKey: "", model: "", systemPrompt: "", temperature: "", maxTokens: "", thinking: "", webTools: true, theme: "dark" },
+  { engineUrl: "", apiKey: "", model: "", systemPrompt: "", temperature: "", maxTokens: "", thinking: "", webTools: true, theme: "dark", speak: false, ttsEngine: "browser", ttsKey: "" },
   store.get("webai.settings", {})
 );
 let convos = store.get("webai.convos", []);
@@ -61,6 +61,267 @@ let activeStream = null; // { controller }
 let keyRetry = null;
 let capsLevels = []; // reasoning_effort levels the engine advertises
 let ctxSize = 0; // context window size, when the engine reports one
+
+// ------------------------------------------------------------- read aloud
+
+let speakCtl = null; // { idx, stop() } for the message currently read aloud
+let speakToken = 0; // guards async kokoro fetches against stop/re-speak
+
+// Strips markdown so an answer sounds natural when read aloud. Code fences
+// keep their content; links keep their text.
+function speakableText(md) {
+  let s = md;
+  s = s.replace(/```[^\n`]*\n?([\s\S]*?)(?:```|$)/g, "\n$1\n");
+  s = s.replace(/`([^`]+)`/g, "$1");
+  s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+  s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+  s = s.replace(/<[^>]*>/g, " ");
+  s = s.replace(/^#{1,6}\s+/gm, "");
+  s = s.replace(/(\*\*|__|~~)/g, "");
+  s = s.replace(/\*([^*\n]+)\*/g, "$1");
+  s = s.replace(/^\s*[-*+]\s+/gm, "");
+  s = s.replace(/^\s*>\s?/gm, "");
+  s = s.replace(/\s*\|\s*/g, " ");
+  s = s.replace(/^[\s|:-]+$/gm, " "); // table separator / hr lines
+  return s.replace(/[ \t]+/g, " ").replace(/\n{2,}/g, "\n").trim();
+}
+
+// Chrome gives up on very long utterances, so read sentence by sentence.
+function sentenceChunks(text) {
+  const chunks = [];
+  let cur = "";
+  for (const part of text.split(/(?<=[.!?])\s+|\n+/)) {
+    if ((cur + " " + part).trim().length > 200 && cur) {
+      chunks.push(cur.trim());
+      cur = part;
+    } else {
+      cur = cur ? cur + " " + part : part;
+    }
+  }
+  if (cur.trim()) chunks.push(cur.trim());
+  return chunks;
+}
+
+// Browser quirks handled here:
+// - utterances queued immediately after cancel() get swallowed, so queue
+//   them on a later tick;
+// - some browsers load voices lazily, and desktop Linux may have none at
+//   all: wait for voiceschanged, then report instead of failing silently.
+function speakBrowser(chunks, done, alive, onStart) {
+  const synth = window.speechSynthesis;
+  if (synth.speaking || synth.pending) synth.cancel();
+  const queue = () => {
+    if (!alive()) return;
+    if (synth.getVoices().length) {
+      chunks.forEach((c, i) => {
+        const u = new SpeechSynthesisUtterance(c);
+        u.onstart = () => {
+          if (alive()) onStart(c);
+        };
+        if (i === chunks.length - 1) {
+          u.onend = done;
+          u.onerror = done;
+        }
+        synth.speak(u);
+      });
+      return;
+    }
+    let settled = false;
+    const onVoices = () => {
+      settled = true;
+      synth.removeEventListener("voiceschanged", onVoices);
+      queue();
+    };
+    synth.addEventListener("voiceschanged", onVoices);
+    setTimeout(() => {
+      if (settled) return;
+      synth.removeEventListener("voiceschanged", onVoices);
+      if (synth.getVoices().length) queue();
+      else {
+        showNotice("Read aloud: this browser has no speech voice installed.");
+        done();
+      }
+    }, 1500);
+  };
+  setTimeout(queue, 50);
+}
+
+// One kokoro round trip per paragraph: smaller requests synthesize (and
+// start playing) sooner, and a stop takes effect between paragraphs.
+async function ttsParagraph(text) {
+  const headers = { "Content-Type": "application/json" };
+  if (settings.ttsKey) headers["X-Web-Tts-Key"] = settings.ttsKey;
+  const res = await fetch("/api/tts", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ text }),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error((data.error && data.error.message) || "HTTP " + res.status);
+  }
+  return res.blob();
+}
+
+function splitParagraphs(text) {
+  const out = [];
+  for (const p of text.split(/\n+/)) {
+    const t = p.trim();
+    if (!t) continue;
+    if (t.length <= 600) {
+      out.push(t);
+      continue;
+    }
+    // very long paragraph: keep chunks at sentence boundaries
+    let cur = "";
+    for (const part of t.split(/(?<=[.!?])\s+/)) {
+      if ((cur + " " + part).trim().length > 600 && cur) {
+        out.push(cur.trim());
+        cur = part;
+      } else {
+        cur = cur ? cur + " " + part : part;
+      }
+    }
+    if (cur.trim()) out.push(cur.trim());
+  }
+  return out;
+}
+
+// Synthesizes and plays the paragraphs one after another. paras comes from
+// splitParagraphs; ctl is the speakCtl entry for this message and gets the
+// current paragraph for highlighting. The chain ends as soon as ctl is
+// replaced or stopped.
+async function speakKokoro(paras, ctl) {
+  let audio = null;
+  ctl.stop = () => {
+    if (audio) audio.pause();
+  };
+  const fail = (err) => {
+    if (speakCtl !== ctl) return;
+    speakCtl = null;
+    updateSpeakButtons();
+    applySpeakHighlight();
+    showNotice("Read aloud failed: " + (err.message || err));
+  };
+  const playNext = async (i) => {
+    if (speakCtl !== ctl) return;
+    if (i >= paras.length) {
+      speakCtl = null;
+      updateSpeakButtons();
+      applySpeakHighlight();
+      return;
+    }
+    ctl.chunk = paras[i];
+    applySpeakHighlight();
+    let blob;
+    try {
+      blob = await ttsParagraph(paras[i]);
+    } catch (err) {
+      fail(err);
+      return;
+    }
+    if (speakCtl !== ctl) return;
+    audio = new Audio(URL.createObjectURL(blob));
+    audio.onended = () => {
+      URL.revokeObjectURL(audio.src);
+      playNext(i + 1);
+    };
+    await audio.play().catch(() => {});
+  };
+  await playNext(0);
+}
+
+function updateSpeakButtons() {
+  document.querySelectorAll(".msg-speak").forEach((b) => {
+    const on = !!(speakCtl && Number(b.dataset.idx) === speakCtl.idx);
+    b.textContent = on ? "stop" : "speak";
+    b.classList.toggle("speaking", on);
+  });
+}
+
+function stopSpeaking() {
+  speakToken++;
+  if (!speakCtl) return;
+  const ctl = speakCtl;
+  speakCtl = null;
+  ctl.stop();
+  updateSpeakButtons();
+  applySpeakHighlight();
+}
+
+// Chunks are plain text; the highlight finds the rendered block whose text
+// starts with the current chunk and marks it. Shorter prefixes are tried
+// when the rendered text does not match (markup artifacts, table cells).
+function findSpeakBlock(content, chunk) {
+  const blocks = content.querySelectorAll("p, ul, ol, pre, h1, h2, h3, h4, h5, h6, blockquote, table");
+  const norm = (s) => s.replace(/\s+/g, " ").trim();
+  for (const n of [60, 30, 15]) {
+    const target = norm(chunk).slice(0, n);
+    if (!target) continue;
+    for (const el of blocks) {
+      if (norm(el.textContent).includes(target)) return el;
+    }
+  }
+  return null;
+}
+
+function applySpeakHighlight() {
+  document.querySelectorAll(".content .speaking-block").forEach((el) => el.classList.remove("speaking-block"));
+  if (!speakCtl || !speakCtl.chunk) return;
+  const art = $("#chat").querySelector('article[data-idx="' + speakCtl.idx + '"]');
+  const content = art && art.querySelector(".content");
+  if (!content) return;
+  const el = findSpeakBlock(content, speakCtl.chunk);
+  if (!el) return;
+  el.classList.add("speaking-block");
+  const chat = $("#chat");
+  const er = el.getBoundingClientRect();
+  const cr = chat.getBoundingClientRect();
+  if (er.top < cr.top || er.bottom > cr.bottom) {
+    el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+}
+
+async function speakAt(idx) {
+  stopSpeaking();
+  const token = ++speakToken;
+  const convo = currentConvo();
+  const msg = convo && convo.messages[idx];
+  if (!msg || msg.role !== "assistant") return;
+  const text = speakableText(messageView(msg).content);
+  if (!text) return;
+  if (settings.ttsEngine === "kokoro") {
+    const paras = splitParagraphs(text);
+    const ctl = { idx, chunk: paras[0] || "", stop: () => {} };
+    speakCtl = ctl;
+    updateSpeakButtons();
+    applySpeakHighlight();
+    try {
+      await speakKokoro(paras, ctl);
+    } catch (err) {
+      if (speakCtl === ctl) {
+        speakCtl = null;
+        updateSpeakButtons();
+        applySpeakHighlight();
+        showNotice("Read aloud failed: " + (err.message || err));
+      }
+    }
+  } else {
+    const chunks = sentenceChunks(text);
+    const ctl = { idx, chunk: chunks[0] || "", stop: () => window.speechSynthesis.cancel() };
+    speakCtl = ctl;
+    speakBrowser(chunks, () => {
+      if (speakCtl === ctl) speakCtl = null;
+      updateSpeakButtons();
+      applySpeakHighlight();
+    }, () => token === speakToken && speakCtl === ctl, (c) => {
+      ctl.chunk = c;
+      applySpeakHighlight();
+    });
+    updateSpeakButtons();
+    applySpeakHighlight();
+  }
+}
 
 const keyDialog = $("#key-dialog");
 const settingsDialog = $("#settings-dialog");
@@ -533,6 +794,13 @@ function renderChat() {
     bar.className = "msg-bar";
     if (!m.pending) {
       if (m.role === "assistant") {
+        const speakBtn = document.createElement("button");
+        speakBtn.className = "msg-act msg-speak";
+        speakBtn.type = "button";
+        speakBtn.title = "Read this answer aloud";
+        speakBtn.textContent = "speak";
+        speakBtn.dataset.idx = i;
+        bar.append(speakBtn);
         const retryBtn = document.createElement("button");
         retryBtn.className = "msg-act msg-retry";
         retryBtn.type = "button";
@@ -624,6 +892,8 @@ function renderChat() {
   });
 
   if (nearBottom) chat.scrollTop = chat.scrollHeight;
+  updateSpeakButtons();
+  applySpeakHighlight();
 }
 
 let renderQueued = false;
@@ -1168,6 +1438,9 @@ async function chat(convo, msg) {
     renderSidebar();
     persist();
     if (msg.content && !msg.aborted) loadFollowups(convo, msg);
+    if (settings.speak && msg.content && !msg.aborted) {
+      speakAt(convo.messages.indexOf(msg));
+    }
   }
 }
 
@@ -1261,8 +1534,19 @@ $("#open-settings").addEventListener("click", () => {
   const wt = $("#set-webtools");
   wt.disabled = !hasSearch;
   wt.checked = hasSearch && settings.webTools !== false;
+  $("#set-speak").checked = settings.speak === true;
+  $("#set-tts-engine").value = settings.ttsEngine === "kokoro" ? "kokoro" : "browser";
+  $("#set-tts-key").value = settings.ttsKey;
+  updateTtsKeyState();
   settingsDialog.showModal();
 });
+
+// the kokoro key only matters when kokoro is the read-aloud engine
+function updateTtsKeyState() {
+  $("#set-tts-key-label").hidden = $("#set-tts-engine").value !== "kokoro";
+}
+
+$("#set-tts-engine").addEventListener("change", updateTtsKeyState);
 
 settingsDialog.addEventListener("close", () => {
   if (settingsDialog.returnValue !== "save") return;
@@ -1272,6 +1556,9 @@ settingsDialog.addEventListener("close", () => {
   settings.temperature = $("#set-temp").value.trim();
   settings.maxTokens = $("#set-maxtok").value.trim();
   settings.webTools = $("#set-webtools").checked && hasSearch;
+  settings.speak = $("#set-speak").checked;
+  settings.ttsEngine = $("#set-tts-engine").value === "kokoro" ? "kokoro" : "browser";
+  settings.ttsKey = $("#set-tts-key").value.trim();
   const tsel = $("#set-thinking");
   const ttext = $("#set-thinking-text");
   if (tsel) settings.thinking = tsel.value;
@@ -1374,6 +1661,13 @@ $("#chat").addEventListener("click", (e) => {
     send();
     return;
   }
+  const spbtn = e.target.closest(".msg-speak");
+  if (spbtn) {
+    const idx = Number(spbtn.dataset.idx);
+    if (speakCtl && speakCtl.idx === idx) stopSpeaking();
+    else speakAt(idx);
+    return;
+  }
   const rbtn = e.target.closest(".msg-retry");
   if (rbtn) {
     retryMessage(currentConvo(), Number(rbtn.dataset.idx));
@@ -1414,6 +1708,7 @@ function init() {
     .then((cfg) => {
       if (cfg.engine) $("#set-engine").placeholder = cfg.engine;
       if (cfg.hasKey) $("#set-key").placeholder = "using the server key";
+      if (cfg.hasTtsKey) $("#set-tts-key").placeholder = "using the server key";
       hasSearch = !!cfg.hasSearch;
       const wt = $("#set-webtools");
       wt.disabled = !hasSearch;

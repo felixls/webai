@@ -38,6 +38,7 @@ func (srv *server) mux(web fs.FS) *http.ServeMux {
 	mux.HandleFunc("GET /api/caps", srv.handleCaps)
 	mux.HandleFunc("POST /api/followups", srv.handleFollowups)
 	mux.HandleFunc("POST /api/chat", srv.handleChat)
+	mux.HandleFunc("POST /api/tts", srv.handleTTS)
 	return mux
 }
 
@@ -46,6 +47,8 @@ type config struct {
 	engine    string
 	apiKey    string
 	searchURL string
+	ttsURL    string
+	ttsKey    string
 }
 
 func envOr(key, def string) string {
@@ -61,6 +64,8 @@ func main() {
 	flag.StringVar(&cfg.engine, "engine", envOr("WEBAI_ENGINE", "http://localhost:8080"), "engine base URL, OpenAI-compatible; /v1 is appended when missing")
 	flag.StringVar(&cfg.apiKey, "api-key", envOr("WEBAI_API_KEY", ""), "API key for the engine")
 	flag.StringVar(&cfg.searchURL, "search", envOr("WEBAI_SEARCH_URL", ""), "search API base URL, used by the web_search and web_fetch tools (empty disables web tools)")
+	flag.StringVar(&cfg.ttsURL, "tts", envOr("WEBAI_TTS_URL", ""), "kokoro TTS base URL used by read-aloud responses")
+	flag.StringVar(&cfg.ttsKey, "tts-key", envOr("WEBAI_TTS_KEY", ""), "API key for the kokoro TTS server")
 	flag.Parse()
 
 	srv := &server{cfg: cfg, client: newHTTPClient()}

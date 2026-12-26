@@ -70,6 +70,8 @@ Open http://localhost:8090.
 | `-engine` | `WEBAI_ENGINE` | `http://localhost:8080` | engine base URL; `/v1` is appended when missing |
 | `-api-key` | `WEBAI_API_KEY` | empty | API key sent to the engine |
 | `-search` | `WEBAI_SEARCH_URL` | empty | search API used by the web tools; empty disables them |
+| `-tts` | `WEBAI_TTS_URL` | empty | kokoro TTS base URL used for read-aloud responses |
+| `-tts-key` | `WEBAI_TTS_KEY` | empty | API key for the kokoro TTS server |
 
 ## API key
 
@@ -84,11 +86,12 @@ per browser; empty values fall back to the server defaults.
 | Method | Path | Meaning |
 | --- | --- | --- |
 | GET | `/` | the chat UI |
-| GET | `/api/config` | `{engine, hasKey}` server defaults |
+| GET | `/api/config` | `{engine, hasKey, ttsUrl, hasTtsKey}` server defaults |
 | GET | `/api/models` | model list, proxied from `<engine>/models` |
 | GET | `/api/caps` | `reasoning_effort_levels` and `context_size`, from `<engine>/props` |
 | POST | `/api/chat` | chat completions, streamed, proxied from `<engine>/chat/completions` |
 | POST | `/api/followups` | `{messages}` in, `{followups: [...]}` out: asks the engine for short follow-up questions shown as clickable chips |
+| POST | `/api/tts` | `{text}` in, mp3 out: read-aloud responses, proxied from `<tts>/audio/speech` (kokoro) |
 
 Engine-specific body fields (`top_k`, `min_p`, ...) pass through untouched;
 the proxy only adds `tools` and appends messages when the tool loop runs.
@@ -137,6 +140,9 @@ chat template does not support tools: turn the toggle off.
   left. Context left needs the context size, which llama-server exposes via
   `/props` (`n_ctx`); other engines just skip that part.
 - Settings: engine URL, API key, system prompt, temperature, max tokens.
+- Read aloud: a speak button on every AI answer, using the browser's TTS by
+  default or kokoro (`-tts` / `WEBAI_TTS_URL`, key via `-tts-key` /
+  `WEBAI_TTS_KEY` or the Settings dialog); optional auto read-aloud toggle.
 - Markdown rendering with code blocks and copy buttons, dark/light theme.
 - Code blocks are syntax highlighted with a vendored highlight.js (~38 common
   languages: go, python, js/ts, rust, c/c++, java, sql, bash, json, yaml...).

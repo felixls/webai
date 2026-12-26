@@ -87,7 +87,82 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"engine":    s.cfg.engine,
 		"hasKey":    s.cfg.apiKey != "",
 		"hasSearch": strings.TrimSpace(s.cfg.searchURL) != "",
+		"ttsUrl":    s.cfg.ttsURL,
+		"hasTtsKey": s.cfg.ttsKey != "",
 	})
+}
+
+// ttsReq is what the browser sends to read a message aloud.
+type ttsReq struct {
+	Text  string `json:"text"`
+	Voice string `json:"voice"`
+}
+
+// handleTTS proxies text to the kokoro server's /audio/speech endpoint and
+// streams the audio back. The key comes from the X-Web-Tts-Key header or
+// the server flag/env; the URL is server-side only (kokoro is a homelab
+// service the browser cannot always reach directly with a key).
+func (s *server) handleTTS(w http.ResponseWriter, r *http.Request) {
+	tts, err := normalizeEngine(s.cfg.ttsURL, s.cfg.ttsKey)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "")
+		return
+	}
+	if v := strings.TrimSpace(r.Header.Get("X-Web-Tts-Key")); v != "" {
+		tts.apiKey = v
+	}
+	var req ttsReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1024*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad request body: "+err.Error(), "")
+		return
+	}
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		writeError(w, http.StatusBadRequest, "text is required", "")
+		return
+	}
+	voice := strings.TrimSpace(req.Voice)
+	if voice == "" {
+		voice = "af_heart"
+	}
+	payload, err := json.Marshal(map[string]any{
+		"model":           "kokoro",
+		"input":           text,
+		"voice":           voice,
+		"response_format": "mp3",
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), "")
+		return
+	}
+	treq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, tts.base+"/audio/speech", bytes.NewReader(payload))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "")
+		return
+	}
+	treq.Header.Set("Content-Type", "application/json")
+	setAuth(treq, tts.apiKey)
+
+	resp, err := s.client.Do(treq)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "kokoro unreachable: "+err.Error(), "")
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = resp.Status
+		}
+		writeError(w, resp.StatusCode, msg, "")
+		return
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.WriteHeader(http.StatusOK)
+	streamCopy(w, r, resp.Body)
 }
 
 type modelList struct {
