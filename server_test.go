@@ -603,6 +603,114 @@ func TestNarrate(t *testing.T) {
 	}
 }
 
+// TestChatCommandBackend: with WEBAI_CMD set, /api/chat runs the command
+// instead of the engine and re-streams its markdown as SSE delta events.
+func TestChatCommandBackend(t *testing.T) {
+	s := testServer("http://engine:8080")
+	s.cfg.cmd = `printf 'hi from harness\nsecond line\n'`
+
+	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"harness","messages":[{"role":"user","content":"x"}]}`))
+	rec := httptest.NewRecorder()
+	s.handleChat(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Errorf("content-type = %q, want text/event-stream", ct)
+	}
+	out := rec.Body.String()
+	if !strings.Contains(out, "hi from harness") || !strings.Contains(out, "second line") {
+		t.Errorf("harness output missing from %q", out)
+	}
+	if !strings.Contains(out, "[DONE]") {
+		t.Errorf("stream not terminated in %q", out)
+	}
+}
+
+// TestChatCommandBackendPayload: the command receives the browser's
+// {model, messages} request as JSON on stdin.
+func TestChatCommandBackendPayload(t *testing.T) {
+	s := testServer("http://engine:8080")
+	s.cfg.cmd = `read req; printf '%s' "$req"` // echo the payload back as the answer
+
+	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"harness","messages":[{"role":"user","content":"x"}]}`))
+	rec := httptest.NewRecorder()
+	s.handleChat(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	// the echoed payload arrives JSON-escaped inside the delta content
+	if out := rec.Body.String(); !strings.Contains(out, `\"role\":\"user\"`) || !strings.Contains(out, `\"model\":\"harness\"`) {
+		t.Errorf("payload missing from %q", out)
+	}
+}
+
+// TestChatCommandBackendFailure: a command that fails before printing
+// anything answers like an unreachable engine (502); its stderr is kept for
+// the error message.
+func TestChatCommandBackendFailure(t *testing.T) {
+	s := testServer("http://engine:8080")
+	s.cfg.cmd = `echo boom >&2; exit 3`
+
+	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"harness","messages":[]}`))
+	rec := httptest.NewRecorder()
+	s.handleChat(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "boom") {
+		t.Errorf("error = %q, want it to carry the command's stderr", rec.Body.String())
+	}
+}
+
+// TestModelsCommandBackend: with the command backend the picker offers the
+// single "harness" entry instead of querying the engine.
+func TestModelsCommandBackend(t *testing.T) {
+	s := testServer("http://engine:8080")
+	s.cfg.cmd = "true"
+
+	rec := httptest.NewRecorder()
+	s.handleModels(rec, httptest.NewRequest(http.MethodGet, "/api/models", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var got struct {
+		Models []string `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got.Models, ",") != "harness" {
+		t.Errorf("models = %v, want [harness]", got.Models)
+	}
+}
+
+// TestNarrateCommandBackend: /api/narrate routes through the command backend
+// too, and a command failure falls back to the original text.
+func TestNarrateCommandBackend(t *testing.T) {
+	s := testServer("http://engine:8080")
+
+	s.cfg.cmd = `printf 'The server has three point five gigabytes of memory.'`
+	rec := httptest.NewRecorder()
+	s.handleNarrate(rec, httptest.NewRequest(http.MethodPost, "/api/narrate", strings.NewReader(`{"model":"harness","text":"The server has 3.5GB of memory."}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "three point five") || !strings.Contains(rec.Body.String(), `"narrated":true`) {
+		t.Errorf("body = %s, want the rewritten text", rec.Body.String())
+	}
+
+	s.cfg.cmd = `exit 1`
+	rec = httptest.NewRecorder()
+	s.handleNarrate(rec, httptest.NewRequest(http.MethodPost, "/api/narrate", strings.NewReader(`{"model":"harness","text":"The server has 3.5GB of memory."}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"narrated":false`) {
+		t.Errorf("body = %s, want the original text with narrated false", rec.Body.String())
+	}
+}
+
 // TestTTSVoices: /api/tts/voices proxies kokoro's /audio/voices and
 // normalizes both plain-string and {id, name} object forms; failures answer
 // with an empty list so the browser keeps its fallback options.

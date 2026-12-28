@@ -1,0 +1,38 @@
+#!/bin/sh
+# devin-ask — webai's WEBAI_CMD backend: reads webai's OpenAI-style JSON
+# request from stdin and prints markdown via `devin -p`.
+#
+# Model selection: the request's model field is passed to devin as --model,
+# except for the picker placeholder "harness" and the empty case — those use
+# devin's own default (~/.config/devin/config.json agent.model).
+#
+# Usage: export WEBAI_CMD=$HOME/bin/devin-ask
+set -eu
+
+req=$(cat)
+
+# Messages carry either a plain string or OpenAI content parts (text plus
+# image_url); the text parts are joined into the prompt.
+prompt=$(printf '%s' "$req" | jq -r '
+  [ .messages[]
+    | if (.content | type) == "string" then .content
+      else ([.content[]? | select(.type == "text") | .text] | join("\n"))
+      end
+  ] | join("\n\n")')
+
+model=$(printf '%s' "$req" | jq -r '.model // ""')
+if [ -n "$model" ] && [ "$model" != "harness" ]; then
+	set -- --model "$model"
+else
+	set --
+fi
+
+# The prompt travels in a temp file (--prompt-file), not on argv: a long
+# conversation can exceed the kernel's per-argument limit (MAX_ARG_STRLEN,
+# 128 KiB) and exec would fail with E2BIG ("argument list too long").
+promptFile=$(mktemp)
+trap 'rm -f "$promptFile"' EXIT
+
+printf '%s' "$prompt" > "$promptFile"
+
+devin "$@" -p --prompt-file "$promptFile"

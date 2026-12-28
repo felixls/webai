@@ -49,6 +49,7 @@ type config struct {
 	listen    string
 	engine    string
 	apiKey    string
+	cmd       string
 	searchURL string
 	ttsURL    string
 	ttsKey    string
@@ -67,6 +68,7 @@ func main() {
 	flag.StringVar(&cfg.listen, "listen", envOr("WEBAI_LISTEN", ":8090"), "address to listen on")
 	flag.StringVar(&cfg.engine, "engine", envOr("WEBAI_ENGINE", "http://localhost:8080"), "engine base URL, OpenAI-compatible; /v1 is appended when missing")
 	flag.StringVar(&cfg.apiKey, "api-key", envOr("WEBAI_API_KEY", ""), "API key for the engine")
+	flag.StringVar(&cfg.cmd, "cmd", envOr("WEBAI_CMD", ""), "command backend (e.g. a pi-ask/devin-ask wrapper): JSON request on stdin, markdown on stdout; overrides the engine")
 	flag.StringVar(&cfg.searchURL, "search", envOr("WEBAI_SEARCH_URL", ""), "search API base URL, used by the web_search and web_fetch tools (empty disables web tools)")
 	flag.StringVar(&cfg.ttsURL, "tts", envOr("WEBAI_TTS_URL", ""), "kokoro TTS base URL used by read-aloud responses")
 	flag.StringVar(&cfg.ttsKey, "tts-key", envOr("WEBAI_TTS_KEY", ""), "API key for the kokoro TTS server")
@@ -79,6 +81,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("webai listening on %s, engine %s", cfg.listen, cfg.engine)
+	if cfg.cmd != "" {
+		log.Printf("webai listening on %s, command backend %q", cfg.listen, cfg.cmd)
+	} else {
+		log.Printf("webai listening on %s, engine %s", cfg.listen, cfg.engine)
+	}
 	log.Fatal(http.ListenAndServe(cfg.listen, srv.mux(web)))
 }

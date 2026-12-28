@@ -69,6 +69,7 @@ Open http://localhost:8090.
 | `-listen` | `WEBAI_LISTEN` | `:8090` | address to listen on |
 | `-engine` | `WEBAI_ENGINE` | `http://localhost:8080` | engine base URL; `/v1` is appended when missing |
 | `-api-key` | `WEBAI_API_KEY` | empty | API key sent to the engine |
+| `-cmd` | `WEBAI_CMD` | empty | command backend (AI harness): wrapper script getting the request JSON on stdin and printing markdown on stdout; overrides the engine |
 | `-search` | `WEBAI_SEARCH_URL` | empty | search API used by the web tools; empty disables them |
 | `-tts` | `WEBAI_TTS_URL` | empty | kokoro TTS base URL used for read-aloud responses |
 | `-tts-key` | `WEBAI_TTS_KEY` | empty | API key for the kokoro TTS server |
@@ -87,7 +88,7 @@ per browser; empty values fall back to the server defaults.
 | Method | Path | Meaning |
 | --- | --- | --- |
 | GET | `/` | the chat UI |
-| GET | `/api/config` | `{engine, hasKey, ttsUrl, hasTtsKey}` server defaults |
+| GET | `/api/config` | `{engine, cmd, hasKey, hasSearch, ttsUrl, hasTtsKey, sttUrl}` server defaults |
 | GET | `/api/models` | model list, proxied from `<engine>/models` |
 | GET | `/api/caps` | `reasoning_effort_levels` and `context_size`, from `<engine>/props` |
 | POST | `/api/chat` | chat completions, streamed, proxied from `<engine>/chat/completions` |
@@ -99,6 +100,41 @@ per browser; empty values fall back to the server defaults.
 
 Engine-specific body fields (`top_k`, `min_p`, ...) pass through untouched;
 the proxy only adds `tools` and appends messages when the tool loop runs.
+
+## Command backend (AI harness)
+
+`-cmd` / `WEBAI_CMD` replaces the HTTP engine with an external command -
+for example an AI harness like the pi harness or the devin CLI. The command
+is run via `sh -c` and speaks a simple contract:
+
+- **stdin**: the request the browser would have sent, as JSON:
+  `{"model": "...", "messages": [{"role": "...", "content": "..."}]}`
+- **stdout**: the answer as markdown, streamed line by line (each line
+  becomes an SSE delta event, so the UI still shows live output)
+- **stderr**: ignored, except in the error message when the command fails
+  before printing anything (then `/api/chat` answers 502)
+
+When the command backend is active:
+
+- `/api/models` offers the single model `harness`; the wrapper receives it in
+  the `model` field and decides the real model (its own default when it is
+  `harness` or empty).
+- The web tools loop is skipped - the harness runs its own tools.
+- `/api/caps` reports no reasoning levels and no context size.
+- `/api/followups` and `/api/narrate` route through the same command.
+
+A wrapper is a few lines of shell, e.g. for a CLI that takes a prompt:
+
+```sh
+#!/bin/sh
+# pi-ask: jq -r '.messages[].content' request.json | pi --print --no-session
+req=$(cat)
+prompt=$(printf '%s' "$req" | jq -r '[.messages[].content] | join("\n\n")')
+exec pi --print --no-session "$prompt"
+```
+
+It needs `jq` and passes the `model` field through as the CLI's own model
+flag when it is set and not `harness`.
 
 ## Web tools
 

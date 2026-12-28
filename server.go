@@ -84,6 +84,7 @@ func writeError(w http.ResponseWriter, status int, msg, code string) {
 
 func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
+		"cmd":       s.cfg.cmd,
 		"engine":    s.cfg.engine,
 		"hasKey":    s.cfg.apiKey != "",
 		"hasSearch": strings.TrimSpace(s.cfg.searchURL) != "",
@@ -244,6 +245,11 @@ type propsCaps struct {
 func (s *server) handleCaps(w http.ResponseWriter, r *http.Request) {
 	levels := []string{}
 	ctxSize := 0
+	if s.cfg.cmd != "" {
+		// the harness manages its own reasoning and context window
+		writeJSON(w, http.StatusOK, map[string]any{"reasoning_effort_levels": []string{}, "context_size": 0})
+		return
+	}
 	eng, err := s.resolveEngine(r)
 	if err == nil {
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, eng.base+"/props", nil)
@@ -271,6 +277,12 @@ func (s *server) handleCaps(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleModels(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.cmd != "" {
+		// single picker entry; the wrapper receives it as the model field and
+		// decides the real model (its own default when it is cmdModelName).
+		writeJSON(w, http.StatusOK, map[string]any{"models": []string{cmdModelName}})
+		return
+	}
 	eng, err := s.resolveEngine(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error(), "")
@@ -326,54 +338,64 @@ const (
 // could ask next. Best effort: any failure answers with an empty list.
 func (s *server) handleFollowups(w http.ResponseWriter, r *http.Request) {
 	empty := map[string]any{"followups": []string{}}
-	eng, err := s.resolveEngine(r)
-	if err != nil {
-		writeJSON(w, http.StatusOK, empty)
-		return
-	}
 	var req followupReq
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusOK, empty)
 		return
 	}
 
-	payload, err := json.Marshal(map[string]any{
-		"model":  req.Model,
-		"stream": false,
-		"messages": []map[string]any{{
-			"role":    "user",
-			"content": followupPrompt(req.Messages),
-		}},
-	})
-	if err != nil {
-		writeJSON(w, http.StatusOK, empty)
-		return
-	}
-	ereq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, eng.base+"/chat/completions", bytes.NewReader(payload))
-	if err != nil {
-		writeJSON(w, http.StatusOK, empty)
-		return
-	}
-	ereq.Header.Set("Content-Type", "application/json")
-	setAuth(ereq, eng.apiKey)
-
-	resp, err := s.client.Do(ereq)
-	if err != nil {
-		writeJSON(w, http.StatusOK, empty)
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	var data struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
 	content := ""
-	if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&data) == nil && len(data.Choices) > 0 {
-		content = data.Choices[0].Message.Content
+	if s.cfg.cmd != "" {
+		// best effort: a failing harness just means no follow-up chips
+		out, _ := runCommand(r.Context(), s.cfg.cmd, map[string]any{
+			"model":    req.Model,
+			"messages": []map[string]any{{"role": "user", "content": followupPrompt(req.Messages)}},
+		}, nil)
+		content = strings.TrimSpace(out)
+	} else {
+		eng, err := s.resolveEngine(r)
+		if err != nil {
+			writeJSON(w, http.StatusOK, empty)
+			return
+		}
+
+		payload, err := json.Marshal(map[string]any{
+			"model":  req.Model,
+			"stream": false,
+			"messages": []map[string]any{{
+				"role":    "user",
+				"content": followupPrompt(req.Messages),
+			}},
+		})
+		if err != nil {
+			writeJSON(w, http.StatusOK, empty)
+			return
+		}
+		ereQ, err := http.NewRequestWithContext(r.Context(), http.MethodPost, eng.base+"/chat/completions", bytes.NewReader(payload))
+		if err != nil {
+			writeJSON(w, http.StatusOK, empty)
+			return
+		}
+		ereQ.Header.Set("Content-Type", "application/json")
+		setAuth(ereQ, eng.apiKey)
+
+		resp, err := s.client.Do(ereQ)
+		if err != nil {
+			writeJSON(w, http.StatusOK, empty)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		var data struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&data) == nil && len(data.Choices) > 0 {
+			content = data.Choices[0].Message.Content
+		}
 	}
 	followups := parseFollowups(content)
 	if followups == nil {
@@ -449,11 +471,6 @@ type narrateReq struct {
 // so the browser does not cache it as a successful narration.
 func (s *server) handleNarrate(w http.ResponseWriter, r *http.Request) {
 	empty := map[string]any{"text": "", "narrated": false}
-	eng, err := s.resolveEngine(r)
-	if err != nil {
-		writeJSON(w, http.StatusOK, empty)
-		return
-	}
 	var req narrateReq
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusOK, empty)
@@ -465,46 +482,65 @@ func (s *server) handleNarrate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	payload, err := json.Marshal(map[string]any{
-		"model":  req.Model,
-		"stream": false,
-		"messages": []map[string]any{{
-			"role":    "user",
-			"content": narratePrompt(answer),
-		}},
-	})
-	if err != nil {
-		writeJSON(w, http.StatusOK, empty)
-		return
-	}
-	erequest, err := http.NewRequestWithContext(r.Context(), http.MethodPost, eng.base+"/chat/completions", bytes.NewReader(payload))
-	if err != nil {
-		writeJSON(w, http.StatusOK, empty)
-		return
-	}
-	erequest.Header.Set("Content-Type", "application/json")
-	setAuth(erequest, eng.apiKey)
-
-	resp, err := s.client.Do(erequest)
-	if err != nil {
-		writeJSON(w, http.StatusOK, empty)
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	var data struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
 	out := answer
 	narrated := false
-	if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&data) == nil && len(data.Choices) > 0 {
-		if v := strings.TrimSpace(data.Choices[0].Message.Content); v != "" {
-			out = v
-			narrated = true
+	if s.cfg.cmd != "" {
+		// best effort: a failing harness leaves the original text
+		if rewrote, err := runCommand(r.Context(), s.cfg.cmd, map[string]any{
+			"model":    req.Model,
+			"messages": []map[string]any{{"role": "user", "content": narratePrompt(answer)}},
+		}, nil); err == nil {
+			if v := strings.TrimSpace(rewrote); v != "" {
+				out = v
+				narrated = true
+			}
+		}
+	} else {
+		eng, err := s.resolveEngine(r)
+		if err != nil {
+			writeJSON(w, http.StatusOK, empty)
+			return
+		}
+
+		payload, err := json.Marshal(map[string]any{
+			"model":  req.Model,
+			"stream": false,
+			"messages": []map[string]any{{
+				"role":    "user",
+				"content": narratePrompt(answer),
+			}},
+		})
+		if err != nil {
+			writeJSON(w, http.StatusOK, empty)
+			return
+		}
+		erequest, err := http.NewRequestWithContext(r.Context(), http.MethodPost, eng.base+"/chat/completions", bytes.NewReader(payload))
+		if err != nil {
+			writeJSON(w, http.StatusOK, empty)
+			return
+		}
+		erequest.Header.Set("Content-Type", "application/json")
+		setAuth(erequest, eng.apiKey)
+
+		resp, err := s.client.Do(erequest)
+		if err != nil {
+			writeJSON(w, http.StatusOK, empty)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		var data struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&data) == nil && len(data.Choices) > 0 {
+			if v := strings.TrimSpace(data.Choices[0].Message.Content); v != "" {
+				out = v
+				narrated = true
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"text": out, "narrated": narrated})
@@ -564,6 +600,10 @@ func cleanFollowups(lines []string) []string {
 }
 
 func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.cmd != "" {
+		s.handleChatCommand(w, r)
+		return
+	}
 	eng, err := s.resolveEngine(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error(), "")
@@ -682,6 +722,57 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 type streamResult struct {
 	content   string
 	toolCalls []toolCall
+}
+
+// handleChatCommand is the command backend branch of handleChat: the
+// browser's {model, messages} goes to WEBAI_CMD as JSON on stdin and the
+// markdown the harness prints on stdout is re-streamed to the browser as
+// OpenAI SSE delta events. The tool loop and web tools are skipped: the
+// harness runs its own tools.
+func (s *server) handleChatCommand(w http.ResponseWriter, r *http.Request) {
+	var body map[string]any
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024*1024)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "bad request body: "+err.Error(), "")
+		return
+	}
+	payload := map[string]any{"model": body["model"], "messages": body["messages"]}
+
+	// The SSE headers are only written once the harness produces its first
+	// line, so a command that fails immediately still answers with a clean
+	// 502 instead of an empty stream.
+	rc := http.NewResponseController(w)
+	started := false
+	begin := func() {
+		if started {
+			return
+		}
+		started = true
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+	}
+	emit := func(line string) {
+		begin()
+		data, err := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]string{"content": line + "\n"}}},
+		})
+		if err != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+		_ = rc.Flush()
+	}
+
+	_, err := runCommand(r.Context(), s.cfg.cmd, payload, emit)
+	if err != nil && !started {
+		writeError(w, http.StatusBadGateway, "command backend: "+err.Error(), "")
+		return
+	}
+	if started {
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		_ = rc.Flush()
+	}
 }
 
 // streamEngineChat forwards the engine's SSE stream to the client chunk by
