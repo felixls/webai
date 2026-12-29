@@ -1,14 +1,31 @@
 # webai
 
+> **A chat frontend for any OpenAI-compatible engine — in one Go binary.**
+> Point it at llama.cpp, vLLM, Ollama, LM Studio, OpenAI or OpenRouter and
+> you get a full chat UI: streaming, web tools, dictation, read-aloud, image
+> attachments. No node, no build step, no framework.
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Go 1.27+](https://img.shields.io/badge/Go-1.27+-00ADD8.svg)](go.mod)
+
 [![webai screenshot](screenshot.png)](screenshot.png)
 
-A small chat frontend in the spirit of the llama.cpp web UI, with a Go
-backend. The backend is engine agnostic: it proxies any OpenAI-compatible
-server, so llama.cpp llama-server, vLLM, Ollama, LM Studio, OpenAI,
-OpenRouter and friends all work the same way.
+The backend is a thin, engine-agnostic proxy: it forwards to whatever
+OpenAI-compatible server you name and streams the response straight through.
+The frontend is plain HTML/CSS/JS embedded with `embed.FS` — edit it, reload,
+no toolchain. The whole thing is one binary you can copy to a server.
 
-Single binary, no build step for the frontend: the UI is embedded with
-`embed.FS` and is plain HTML/CSS/JS.
+## Contents
+
+- [Run](#run)
+- [Docker / Podman](#docker--podman)
+- [Flags](#flags)
+- [API key](#api-key)
+- [Endpoints](#endpoints)
+- [Command backend (AI harness)](#command-backend-ai-harness)
+- [Web tools](#web-tools)
+- [What you get](#what-you-get)
+- [Dev](#dev)
 
 ## Run
 
@@ -17,9 +34,9 @@ make build
 ./bin/webai -engine http://localhost:8080   # llama-server
 ```
 
-Open http://localhost:8090.
+Open **http://localhost:8090**.
 
-More examples:
+Other engines:
 
 ```sh
 ./bin/webai -engine http://localhost:11434            # Ollama (OpenAI endpoint)
@@ -64,6 +81,9 @@ Open http://localhost:8090.
 
 ## Flags
 
+Every flag also has an env var, so containers and systemd units can stay
+flag-free.
+
 | Flag | Env | Default | Meaning |
 | --- | --- | --- | --- |
 | `-listen` | `WEBAI_LISTEN` | `:8090` | address to listen on |
@@ -103,7 +123,7 @@ the proxy only adds `tools` and appends messages when the tool loop runs.
 
 ## Command backend (AI harness)
 
-`-cmd` / `WEBAI_CMD` replaces the HTTP engine with an external command -
+`-cmd` / `WEBAI_CMD` replaces the HTTP engine with an external command —
 for example an AI harness like the pi harness or the devin CLI. The command
 is run via `sh -c` and speaks a simple contract:
 
@@ -119,7 +139,7 @@ When the command backend is active:
 - `/api/models` offers the single model `harness`; the wrapper receives it in
   the `model` field and decides the real model (its own default when it is
   `harness` or empty).
-- The web tools loop is skipped - the harness runs its own tools.
+- The web tools loop is skipped — the harness runs its own tools.
 - `/api/caps` reports no reasoning levels and no context size.
 - `/api/followups` and `/api/narrate` route through the same command.
 
@@ -142,8 +162,8 @@ When the browser sends `X-Web-Tools: 1` (the default; toggle in Settings)
 and the server has a search API configured (`-search` / `WEBAI_SEARCH_URL`),
 the proxy offers the model two tools and runs the agent loop itself:
 
-- `web_search` - POSTs `{query, count}` to `<search>/api/search`
-- `web_fetch` - POSTs `{url}` to `<search>/api/fetch`, result truncated to
+- `web_search` — POSTs `{query, count}` to `<search>/api/search`
+- `web_fetch` — POSTs `{url}` to `<search>/api/fetch`, result truncated to
   12000 characters
 
 The search service answers `/api/search` with `{results: [{title, url,
@@ -156,65 +176,76 @@ synthetic `{"tool": ...}` SSE events are emitted so the UI can show
 conversation history, so follow-up questions do not re-search. Engines whose
 chat template does not support tools: turn the toggle off.
 
-## UI
+## What you get
 
-- Conversations are stored in the browser (localStorage).
-- Model picker is filled from `<engine>/models`; free text is allowed.
-- Model thoughts are shown in a collapsible block, collapsed by default.
-  They come from a separate reasoning field (`reasoning_content`, `reasoning`,
-  `thinking`) or from inline `<think>` tags in the content, so both work.
-- Thinking level: sent as `reasoning_effort`. When the engine advertises its
-  levels (llama-server does, via `/props`) you get a dropdown, otherwise a
-  free-text field.
-- Web tool usage (search / fetch) is shown as small status rows above the
-  answer; see "Web tools" below.
-- After each answer the engine is asked for follow-up questions; they show
-  up as clickable chips below the stats line and send themselves as the
-  next message, so the conversation keeps going.
-- Every message has a copy button (appears on hover). AI messages also get
-  a retry button that regenerates the answer from that point (later turns
-  are dropped), and every message can be deleted; deleting the last message
-  of a conversation removes the conversation.
-- Answers show stats when the engine reports usage (`stream_options:
-  include_usage` is sent automatically): tokens/sec, token count and context
-  left. Context left needs the context size, which llama-server exposes via
-  `/props` (`n_ctx`); other engines just skip that part.
+**Conversations**
+
+- Stored in the browser (localStorage); a fresh chat opens on load and
+  previous conversations stay in the sidebar.
+- Enter sends, Shift+Enter is a newline; the send button becomes **Stop**
+  while streaming.
+- Every message has a copy button (appears on hover). AI answers also get a
+  **retry** button that regenerates from that point (later turns are dropped),
+  and any message can be deleted — deleting the last one removes the
+  conversation.
+- After each answer the engine suggests follow-up questions; they appear as
+  clickable chips and send themselves as the next message.
+
+**Models and reasoning**
+
+- The model picker is filled from `<engine>/models`; free text is allowed.
+- Model thoughts render in a collapsible block, collapsed by default. They
+  come from a separate reasoning field (`reasoning_content`, `reasoning`,
+  `thinking`) *or* from inline `<think>` tags, so both work.
+- Thinking level is sent as `reasoning_effort`. When the engine advertises
+  its levels (llama-server does, via `/props`) you get a dropdown, otherwise
+  a free-text field.
+- Answers show live stats when the engine reports usage
+  (`stream_options: include_usage` is sent automatically): tokens/sec, token
+  count and context left. Context left needs the context size, which
+  llama-server exposes via `/props` (`n_ctx`); other engines skip that part.
 - Settings: engine URL, API key, system prompt, temperature, max tokens.
-- Dictation: the mic button records and shows a live voice wave in the input
-  card; stop manually (click again) or automatically (browser engine stops on
-  silence, wyoming engine after trailing silence or a 2 minute cap). The
-  transcript is appended to the input so it can be edited before sending.
-  Two engines, switchable in Settings: the browser's Web Speech API (the
-  default, with live interim results) or a wyoming STT server (`-stt` /
-  `WEBAI_STT_URL`, URL overridable per browser). Browsers without Web
-  Speech, and recordings the browser engine cannot transcribe (its speech
-  service ending without text), fall back to the wyoming server.
-- Read aloud: a speak button on every AI answer, using the browser's TTS by
-  default or kokoro (`-tts` / `WEBAI_TTS_URL`, key via `-tts-key` /
-  `WEBAI_TTS_KEY` or the Settings dialog), with the kokoro voice selectable
-  from the server's own voice list; optional auto read-aloud toggle.
-  Before speaking, the answer is sent through the engine once (`/api/narrate`)
-  for a spoken-friendly rewrite - numbers, slash-separated words and symbols
-  written the way they are read aloud. The rewrite is cached per message;
-  a failed rewrite is read as the original text but not cached, so the next
-  read-aloud retries it.
-- Markdown rendering with code blocks and copy buttons, dark/light theme.
-- Code blocks are syntax highlighted with a vendored highlight.js (~38 common
-  languages: go, python, js/ts, rust, c/c++, java, sql, bash, json, yaml...).
-  Fences without a language hint are auto-detected.
-- SVG code blocks (an ```svg fence, or any block whose content is
+- **Share settings between devices** — Settings → *Share (QR)* shows a QR
+code holding the settings encrypted (PBKDF2 + AES-GCM); type the short
+numeric key on the other device to unlock them. The key never appears in the
+QR, and needs a secure context (`https://` or `localhost`) for WebCrypto.
+
+**Hands-free**
+
+- **Dictation** — the mic button records and shows a live voice wave in the
+  input card. Stop manually, or automatically (browser engine on silence;
+  wyoming engine after trailing silence or a 2-minute cap). The transcript
+  lands in the input so you can edit it before sending. Two engines,
+  switchable in Settings: the browser's Web Speech API (default, with live
+  interim results) or a wyoming STT server (`-stt` / `WEBAI_STT_URL`, URL
+  overridable per browser). Browsers without Web Speech — and recordings the
+  browser engine cannot transcribe — fall back to the wyoming server.
+- **Read aloud** — a speak button on every AI answer, using the browser's TTS
+  by default or kokoro (`-tts` / `WEBAI_TTS_URL`, key via `-tts-key` /
+  `WEBAI_TTS_KEY` or the Settings dialog), with the voice selectable from the
+  server's own voice list. Optional auto read-aloud toggle. Before speaking,
+  the answer goes through the engine once (`/api/narrate`) for a
+  spoken-friendly rewrite — numbers, slash-separated words and symbols written
+  the way they are read aloud. The rewrite is cached per message; a failed
+  rewrite is read as the original text but not cached, so the next read-aloud
+  retries it.
+
+**Rendering and attachments**
+
+- Markdown with code blocks and copy buttons; dark/light theme.
+- Syntax highlighting via a vendored highlight.js (~38 common languages: go,
+  python, js/ts, rust, c/c++, java, sql, bash, json, yaml...). Fences without
+  a language hint are auto-detected.
+- **SVG code blocks** (an ```svg fence, or any block whose content is
   `<svg>...</svg>`) render a live preview on a light canvas by default; the
   codebar gets a preview/code toggle next to the copy button. Click the
-  preview or its expand button to open it full-page in an overlay; close
-  with the button, a click outside, or Esc.
-- Image attachments: the `image` button, clipboard paste and drag & drop
-  attach pictures (large ones are downscaled to 1280px JPEG so conversations
-  stay inside the localStorage quota). They are sent as OpenAI `image_url`
-  content parts, so vision models can describe them; thumbnails live in the
-  message and open full-size in the overlay when clicked.
-- A fresh chat is shown on load; previous conversations stay in the sidebar.
-- Enter sends, Shift+Enter is a newline, the send button becomes Stop
-  while streaming.
+  preview or its expand button to open it full-page in an overlay; close with
+  the button, a click outside, or Esc.
+- **Image attachments** — the `image` button, clipboard paste and drag & drop
+  all work. Large images are downscaled to 1280px JPEG so conversations stay
+  inside the localStorage quota. They are sent as OpenAI `image_url` content
+  parts, so vision models can describe them; thumbnails live in the message
+  and open full-size in the overlay when clicked.
 
 ## Dev
 
