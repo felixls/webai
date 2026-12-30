@@ -37,23 +37,30 @@ func (srv *server) mux(web fs.FS) *http.ServeMux {
 	mux.HandleFunc("GET /api/models", srv.handleModels)
 	mux.HandleFunc("GET /api/caps", srv.handleCaps)
 	mux.HandleFunc("POST /api/followups", srv.handleFollowups)
+	mux.HandleFunc("POST /api/narrate", srv.handleNarrate)
 	mux.HandleFunc("POST /api/chat", srv.handleChat)
 	mux.HandleFunc("POST /api/tts", srv.handleTTS)
 	mux.HandleFunc("GET /api/tts/voices", srv.handleTTSVoices)
 	mux.HandleFunc("POST /api/stt", srv.handleSTT)
-	mux.HandleFunc("POST /api/narrate", srv.handleNarrate)
+	mux.HandleFunc("GET /api/stock", srv.handleStock)
+	mux.HandleFunc("GET /api/weather", srv.handleWeather)
 	return mux
 }
 
 type config struct {
-	listen    string
-	engine    string
-	apiKey    string
-	cmd       string
-	searchURL string
-	ttsURL    string
-	ttsKey    string
-	sttURL    string
+	listen       string
+	engine       string
+	apiKey       string
+	cmd          string
+	searchURL    string
+	ttsURL       string
+	ttsKey       string
+	sttURL       string
+	yahooURL     string
+	geocodeURL   string
+	openMeteoURL string
+	airURL       string
+	swpcURL      string
 }
 
 func envOr(key, def string) string {
@@ -73,6 +80,11 @@ func main() {
 	flag.StringVar(&cfg.ttsURL, "tts", envOr("WEBAI_TTS_URL", ""), "kokoro TTS base URL used by read-aloud responses")
 	flag.StringVar(&cfg.ttsKey, "tts-key", envOr("WEBAI_TTS_KEY", ""), "API key for the kokoro TTS server")
 	flag.StringVar(&cfg.sttURL, "stt", envOr("WEBAI_STT_URL", ""), "wyoming STT server host:port used for speech-to-text")
+	flag.StringVar(&cfg.yahooURL, "yahoo", envOr("WEBAI_YAHOO_URL", "https://query1.finance.yahoo.com"), "yahoo finance base URL used by the stock_chart tool and /api/stock")
+	flag.StringVar(&cfg.geocodeURL, "geocode", envOr("WEBAI_GEOCODE_URL", "https://geocoding-api.open-meteo.com/v1/search"), "open-meteo geocoding URL used by the weather_forecast tool and /api/weather")
+	flag.StringVar(&cfg.openMeteoURL, "open-meteo", envOr("WEBAI_OPENMETEO_URL", "https://api.open-meteo.com/v1/forecast"), "open-meteo forecast URL used by the weather_forecast tool and /api/weather")
+	flag.StringVar(&cfg.airURL, "air", envOr("WEBAI_AIR_URL", "https://air-quality-api.open-meteo.com/v1/air-quality"), "open-meteo air quality URL used by the weather widget")
+	flag.StringVar(&cfg.swpcURL, "swpc", envOr("WEBAI_SWPC_URL", "https://services.swpc.noaa.gov/products"), "NOAA space weather product base URL used by the weather widget")
 	flag.Parse()
 
 	srv := &server{cfg: cfg, client: newHTTPClient()}

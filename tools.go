@@ -47,6 +47,39 @@ func webToolDefs() []map[string]any {
 		{
 			"type": "function",
 			"function": map[string]any{
+				"name":        "stock_chart",
+				"description": "Fetch the quote, price history and recent news for a stock ticker from Yahoo Finance (e.g. AAPL, TSLA, MSFT, ^GSPC, BTC-USD, EURUSD=X). Call this whenever the user asks about a stock's price, performance, history or chart. In the answer, place a fenced block whose language is stock-chart and whose first line is the ticker (optionally followed by an initial range, e.g. 'stock-chart\nDELL\n1y') where the chart should appear: the UI replaces it with an interactive candlestick/line chart with range switching (1D..MAX) and a measure tool.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"ticker": map[string]any{"type": "string", "description": "Yahoo Finance ticker symbol, e.g. AAPL or BTC-USD"},
+						"range": map[string]any{
+							"type":        "string",
+							"description": "Initial chart range (the user can switch it in the UI)",
+							"enum":        []string{"1d", "5d", "1wk", "1mo", "ytd", "1y", "5y", "max"},
+						},
+					},
+					"required": []string{"ticker"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "weather_forecast",
+				"description": "Fetch the current conditions and a multi-day forecast for a place (city or town worldwide, e.g. Dublin, Tokyo, New York) from Open-Meteo: temperature, humidity, wind, pressure, visibility, precipitation, sun position, air quality and space weather. Call this whenever the user asks about the weather. In the answer, place a fenced block whose language is weather and whose first line is the place name, e.g. 'weather\nDublin', where the forecast should appear: the UI replaces it with an interactive widget offering today, this week and next-10-days views.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"place": map[string]any{"type": "string", "description": "Place name to geocode, e.g. Dublin or Tokyo"},
+					},
+					"required": []string{"place"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
 				"name":        "web_fetch",
 				"description": "Fetch a public web page and return its readable content as markdown.",
 				"parameters": map[string]any{
@@ -168,13 +201,17 @@ func (s *server) runTool(r *http.Request, name string, args map[string]any) stri
 		return s.webSearch(r, args)
 	case "web_fetch":
 		return s.webFetch(r, args)
+	case "stock_chart":
+		return s.stockTool(r, args)
+	case "weather_forecast":
+		return s.weatherTool(r, args)
 	default:
 		return "error: unknown tool " + name
 	}
 }
 
-// postSearchAPI calls the configured search service for the web_search and
-// web_fetch tools.
+// postSearchAPI calls the agent-search service, the same backend the pi
+// web-search and web-fetch tools use.
 func (s *server) postSearchAPI(r *http.Request, path string, payload map[string]any, timeout time.Duration) (map[string]any, error) {
 	base := strings.TrimRight(strings.TrimSpace(s.cfg.searchURL), "/")
 	if base == "" {

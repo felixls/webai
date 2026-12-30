@@ -10,6 +10,8 @@ help: ## Show this help message
 install: ## Install development tools (golangci-lint, air)
 	@command -v $(GOBIN)/golangci-lint >/dev/null 2>&1 || GOBIN=$(GOBIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION)
 	@command -v air >/dev/null 2>&1 || GOBIN=$(GOBIN) go install github.com/air-verse/air@latest
+	# Configuring git hooks path
+	git config core.hooksPath .githooks
 	@echo "Done. Tools installed to $(GOBIN)"
 
 .PHONY: build
@@ -32,6 +34,11 @@ test: ## Run unit tests
 lint: ## Run golangci-lint
 	$(GOBIN)/golangci-lint run ./...
 
+.PHONY: fmt
+fmt: ## Apply the golangci-lint formatters (gci, gofmt, gofumpt, goimports)
+	$(GOBIN)/golangci-lint fmt ./...
+
 .PHONY: tidy
 tidy: ## Run go mod tidy
 	go mod tidy
+

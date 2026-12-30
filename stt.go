@@ -27,10 +27,10 @@ import (
 )
 
 const (
-	sttRate       = 16000               // Wyoming expects 16 kHz
-	sttChunkSize  = 4096                // audio-chunk payload size
-	sttTimeout    = 30 * time.Second    // overall transcription deadline
-	sttSettleTime = 1500 * time.Millisecond // quiet time after the last text before resolving
+	sttRate        = 16000                   // Wyoming expects 16 kHz
+	sttChunkSize   = 4096                    // audio-chunk payload size
+	sttTimeout     = 30 * time.Second        // overall transcription deadline
+	sttSettleTime  = 1500 * time.Millisecond // quiet time after the last text before resolving
 	sttDefaultPort = "10300"
 )
 
@@ -304,9 +304,9 @@ func parseWav(data []byte) (samples []float64, rate int, channels int, ok bool) 
 		switch id {
 		case "fmt ":
 			if size >= 16 {
-				channels = int(binary.LittleEndian.Uint16(data[body+2 :]))
+				channels = int(binary.LittleEndian.Uint16(data[body+2:]))
 				rate = int(binary.LittleEndian.Uint32(data[body+4:]))
-				format = int(binary.LittleEndian.Uint16(data[body+14 :]))
+				format = int(binary.LittleEndian.Uint16(data[body+14:]))
 			}
 			if size >= 20 {
 				bits = int(binary.LittleEndian.Uint16(data[body+16:]))

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -84,8 +85,8 @@ func writeError(w http.ResponseWriter, status int, msg, code string) {
 
 func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"cmd":       s.cfg.cmd,
 		"engine":    s.cfg.engine,
+		"cmd":       s.cfg.cmd,
 		"hasKey":    s.cfg.apiKey != "",
 		"hasSearch": strings.TrimSpace(s.cfg.searchURL) != "",
 		"ttsUrl":    s.cfg.ttsURL,
@@ -243,13 +244,13 @@ type propsCaps struct {
 // its /props endpoint, so the UI can offer them. Engines without the field
 // answer with an empty list; the UI then falls back to a free-text input.
 func (s *server) handleCaps(w http.ResponseWriter, r *http.Request) {
-	levels := []string{}
-	ctxSize := 0
 	if s.cfg.cmd != "" {
 		// the harness manages its own reasoning and context window
 		writeJSON(w, http.StatusOK, map[string]any{"reasoning_effort_levels": []string{}, "context_size": 0})
 		return
 	}
+	levels := []string{}
+	ctxSize := 0
 	eng, err := s.resolveEngine(r)
 	if err == nil {
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, eng.base+"/props", nil)
@@ -318,6 +319,8 @@ func (s *server) handleModels(w http.ResponseWriter, r *http.Request) {
 	for _, m := range list.Data {
 		ids = append(ids, m.ID)
 	}
+	// the picker falls back to the first entry, so hand it over sorted a-z
+	slices.Sort(ids)
 	writeJSON(w, http.StatusOK, map[string]any{"models": ids})
 }
 
@@ -371,15 +374,15 @@ func (s *server) handleFollowups(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, empty)
 			return
 		}
-		ereQ, err := http.NewRequestWithContext(r.Context(), http.MethodPost, eng.base+"/chat/completions", bytes.NewReader(payload))
+		ereq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, eng.base+"/chat/completions", bytes.NewReader(payload))
 		if err != nil {
 			writeJSON(w, http.StatusOK, empty)
 			return
 		}
-		ereQ.Header.Set("Content-Type", "application/json")
-		setAuth(ereQ, eng.apiKey)
+		ereq.Header.Set("Content-Type", "application/json")
+		setAuth(ereq, eng.apiKey)
 
-		resp, err := s.client.Do(ereQ)
+		resp, err := s.client.Do(ereq)
 		if err != nil {
 			writeJSON(w, http.StatusOK, empty)
 			return
@@ -503,6 +506,7 @@ func (s *server) handleNarrate(w http.ResponseWriter, r *http.Request) {
 		}
 
 		payload, err := json.Marshal(map[string]any{
+
 			"model":  req.Model,
 			"stream": false,
 			"messages": []map[string]any{{
@@ -729,13 +733,22 @@ type streamResult struct {
 // markdown the harness prints on stdout is re-streamed to the browser as
 // OpenAI SSE delta events. The tool loop and web tools are skipped: the
 // harness runs its own tools.
+// stockChartHint is prepended to harness requests so the command backend,
+// which never sees the tool definitions, still knows how to ask for the
+// interactive chart.
+const stockChartHint = "When an answer shows a stock chart or price data for a ticker, include a fenced block with the language stock-chart and the Yahoo Finance ticker on the first line (optionally followed by an initial range like 1y or 1mo), e.g.:\n\n```stock-chart\nDELL\n```\n\nWhen an answer discusses the weather for a place, include a fenced block with the language weather and the place name on the first line, e.g.:\n\n```weather\nDublin\n```\n\nThe UI replaces those blocks with interactive widgets; place them where the chart or forecast should appear and do not draw the charts yourself."
+
 func (s *server) handleChatCommand(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024*1024)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "bad request body: "+err.Error(), "")
 		return
 	}
-	payload := map[string]any{"model": body["model"], "messages": body["messages"]}
+	// The harness runs its own tools, so it never sees the web tool
+	// definitions: hand it the stock-chart fence convention instead.
+	messages, _ := body["messages"].([]any)
+	messages = append([]any{map[string]any{"role": "system", "content": stockChartHint}}, messages...)
+	payload := map[string]any{"model": body["model"], "messages": messages}
 
 	// The SSE headers are only written once the harness produces its first
 	// line, so a command that fails immediately still answers with a clean

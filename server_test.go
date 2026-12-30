@@ -427,108 +427,6 @@ func TestFollowups(t *testing.T) {
 	}
 }
 
-func TestChatImageForward(t *testing.T) {
-	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		msgs, _ := body["messages"].([]any)
-		if len(msgs) != 1 {
-			t.Fatalf("messages = %d, want 1", len(msgs))
-		}
-		m, _ := msgs[0].(map[string]any)
-		parts, ok := m["content"].([]any)
-		if !ok || len(parts) != 2 {
-			t.Fatalf("content = %v, want two parts", m["content"])
-		}
-		part, _ := parts[1].(map[string]any)
-		if part["type"] != "image_url" {
-			t.Errorf("second part = %v, want image_url", part)
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"a cat\"}}]}\n\n")
-		_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	}))
-	defer engine.Close()
-
-	s := testServer(engine.URL)
-	body := `{"model":"m1","messages":[{"role":"user","content":[{"type":"text","text":"what is this?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]}],"stream":true}`
-	rec := httptest.NewRecorder()
-	s.handleChat(rec, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), "a cat") {
-		t.Errorf("body = %q, want streamed content", rec.Body.String())
-	}
-}
-
-func TestChatEngineUnreachable(t *testing.T) {
-	s := testServer("http://127.0.0.1:1")
-
-	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"m1"}`))
-	rec := httptest.NewRecorder()
-	s.handleChat(rec, req)
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502", rec.Code)
-	}
-}
-
-// TestTTSProxy: /api/tts forwards the text to kokoro's /audio/speech and
-// streams the audio back; the key comes from the server config or the
-// X-Web-Tts-Key header override.
-func TestTTSProxy(t *testing.T) {
-	var gotKey string
-	var gotBody map[string]any
-	kokoro := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/audio/speech" {
-			t.Errorf("path = %q, want /v1/audio/speech", r.URL.Path)
-		}
-		gotKey = r.Header.Get("Authorization")
-		_ = json.NewDecoder(r.Body).Decode(&gotBody)
-		w.Header().Set("Content-Type", "audio/mpeg")
-		_, _ = io.WriteString(w, "mp3-bytes")
-	}))
-	defer kokoro.Close()
-
-	s := testServer(kokoro.URL)
-	s.cfg.ttsURL = kokoro.URL
-	s.cfg.ttsKey = "srv-key"
-
-	rec := httptest.NewRecorder()
-	s.handleTTS(rec, httptest.NewRequest(http.MethodPost, "/api/tts", strings.NewReader(`{"text":"hello there"}`)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	if gotKey != "Bearer srv-key" {
-		t.Errorf("auth = %q, want Bearer srv-key", gotKey)
-	}
-	if gotBody["model"] != "kokoro" || gotBody["input"] != "hello there" || gotBody["voice"] != "af_heart" || gotBody["response_format"] != "mp3" {
-		t.Errorf("payload = %v", gotBody)
-	}
-	if rec.Body.String() != "mp3-bytes" {
-		t.Errorf("body = %q, want the upstream audio", rec.Body.String())
-	}
-	if ct := rec.Header().Get("Content-Type"); ct != "audio/mpeg" {
-		t.Errorf("content-type = %q, want audio/mpeg", ct)
-	}
-
-	// header key overrides the server key
-	req := httptest.NewRequest(http.MethodPost, "/api/tts", strings.NewReader(`{"text":"hi"}`))
-	req.Header.Set("X-Web-Tts-Key", "hdr-key")
-	rec = httptest.NewRecorder()
-	s.handleTTS(rec, req)
-	if gotKey != "Bearer hdr-key" {
-		t.Errorf("auth = %q, want Bearer hdr-key", gotKey)
-	}
-
-	// empty text is a bad request
-	rec = httptest.NewRecorder()
-	s.handleTTS(rec, httptest.NewRequest(http.MethodPost, "/api/tts", strings.NewReader(`{"text":"  "}`)))
-	if rec.Code != http.StatusBadRequest {
-		t.Errorf("empty text status = %d, want 400", rec.Code)
-	}
-}
-
 func TestNarrate(t *testing.T) {
 	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
@@ -600,6 +498,52 @@ func TestNarrate(t *testing.T) {
 	}
 	if got.Text != "The server has 3.5GB of memory." || got.Narrated {
 		t.Errorf("body = %+v, want original text with narrated false", got)
+	}
+}
+
+func TestChatImageForward(t *testing.T) {
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		if len(msgs) != 1 {
+			t.Fatalf("messages = %d, want 1", len(msgs))
+		}
+		m, _ := msgs[0].(map[string]any)
+		parts, ok := m["content"].([]any)
+		if !ok || len(parts) != 2 {
+			t.Fatalf("content = %v, want two parts", m["content"])
+		}
+		part, _ := parts[1].(map[string]any)
+		if part["type"] != "image_url" {
+			t.Errorf("second part = %v, want image_url", part)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"a cat\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer engine.Close()
+
+	s := testServer(engine.URL)
+	body := `{"model":"m1","messages":[{"role":"user","content":[{"type":"text","text":"what is this?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]}],"stream":true}`
+	rec := httptest.NewRecorder()
+	s.handleChat(rec, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "a cat") {
+		t.Errorf("body = %q, want streamed content", rec.Body.String())
+	}
+}
+
+func TestChatEngineUnreachable(t *testing.T) {
+	s := testServer("http://127.0.0.1:1")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"m1"}`))
+	rec := httptest.NewRecorder()
+	s.handleChat(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
 	}
 }
 
@@ -708,6 +652,62 @@ func TestNarrateCommandBackend(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"narrated":false`) {
 		t.Errorf("body = %s, want the original text with narrated false", rec.Body.String())
+	}
+}
+
+// TestTTSProxy: /api/tts forwards the text to kokoro's /audio/speech and
+// streams the audio back; the key comes from the server config or the
+// X-Web-Tts-Key header override.
+func TestTTSProxy(t *testing.T) {
+	var gotKey string
+	var gotBody map[string]any
+	kokoro := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/speech" {
+			t.Errorf("path = %q, want /v1/audio/speech", r.URL.Path)
+		}
+		gotKey = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = io.WriteString(w, "mp3-bytes")
+	}))
+	defer kokoro.Close()
+
+	s := testServer(kokoro.URL)
+	s.cfg.ttsURL = kokoro.URL
+	s.cfg.ttsKey = "srv-key"
+
+	rec := httptest.NewRecorder()
+	s.handleTTS(rec, httptest.NewRequest(http.MethodPost, "/api/tts", strings.NewReader(`{"text":"hello there"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if gotKey != "Bearer srv-key" {
+		t.Errorf("auth = %q, want Bearer srv-key", gotKey)
+	}
+	if gotBody["model"] != "kokoro" || gotBody["input"] != "hello there" || gotBody["voice"] != "af_heart" || gotBody["response_format"] != "mp3" {
+		t.Errorf("payload = %v", gotBody)
+	}
+	if rec.Body.String() != "mp3-bytes" {
+		t.Errorf("body = %q, want the upstream audio", rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "audio/mpeg" {
+		t.Errorf("content-type = %q, want audio/mpeg", ct)
+	}
+
+	// header key overrides the server key
+	req := httptest.NewRequest(http.MethodPost, "/api/tts", strings.NewReader(`{"text":"hi"}`))
+	req.Header.Set("X-Web-Tts-Key", "hdr-key")
+	rec = httptest.NewRecorder()
+	s.handleTTS(rec, req)
+	if gotKey != "Bearer hdr-key" {
+		t.Errorf("auth = %q, want Bearer hdr-key", gotKey)
+	}
+
+	// empty text is a bad request
+	rec = httptest.NewRecorder()
+	s.handleTTS(rec, httptest.NewRequest(http.MethodPost, "/api/tts", strings.NewReader(`{"text":"  "}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("empty text status = %d, want 400", rec.Code)
 	}
 }
 

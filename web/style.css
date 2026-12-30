@@ -298,6 +298,298 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 
 .tool-status { flex-shrink: 0; }
 
+/* ------------------------------------------------------- stock charts */
+
+.stock-widget {
+  margin: 2px 0 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+  max-width: 720px;
+}
+
+.stock-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px 6px;
+}
+
+.stock-sym {
+  font-weight: 700;
+  font-size: 0.9375rem;
+}
+
+.stock-name {
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stock-price {
+  margin-left: auto;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.stock-chg {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.8125rem;
+}
+
+.stock-chg.up { color: var(--hl-string); }
+.stock-chg.down { color: var(--danger); }
+
+.stock-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 0 12px 8px;
+}
+
+.stock-ranges {
+  display: flex;
+  gap: 2px;
+  background: var(--code-bg);
+  border-radius: 7px;
+  padding: 2px;
+}
+
+.stock-range {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.stock-range:hover { color: var(--text); }
+
+.stock-range.active {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.stock-type {
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.6875rem;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.stock-type:hover { color: var(--text); }
+
+/* expanded: the chart (without news) fills the whole window */
+.stock-widget.expanded {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  max-width: none;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.stock-widget.expanded .stock-canvas-wrap { flex: 1; min-height: 0; }
+
+.stock-widget.expanded .stock-news { display: none; }
+
+body.stock-expanded { overflow: hidden; }
+
+/* ------------------------------------------------------ weather widget */
+
+.weather-widget {
+  margin: 2px 0 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+  max-width: 720px;
+}
+
+.weather-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px 6px;
+}
+
+.weather-icon { font-size: 1.25rem; }
+
+.weather-place { font-weight: 700; font-size: 0.9375rem; }
+
+.weather-temp {
+  margin-left: auto;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.weather-desc { color: var(--text-muted); font-size: 0.8125rem; }
+
+.weather-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 0 12px 8px;
+}
+
+.weather-views {
+  display: flex;
+  gap: 4px;
+  background: var(--code-bg);
+  border-radius: 8px;
+  padding: 3px;
+}
+
+.weather-view {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.6875rem;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.weather-view.active { background: var(--accent); color: var(--accent-ink); }
+
+.weather-view:hover:not(.active) { color: var(--text); }
+
+.weather-body { padding: 0 8px 10px; }
+
+.weather-canvas-wrap { cursor: crosshair; touch-action: none; }
+
+.weather-canvas { display: block; }
+
+.weather-days { display: flex; flex-direction: column; }
+
+.weather-day {
+  display: grid;
+  grid-template-columns: 6.5em 1fr auto auto auto;
+  gap: 10px;
+  align-items: center;
+  padding: 6px;
+  border-top: 1px solid var(--hairline);
+  font-size: 0.8125rem;
+}
+
+.weather-day:first-child { border-top: 0; }
+
+.weather-day-when { font-weight: 600; }
+
+.weather-day-cond {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.weather-day-precip { color: var(--accent); font-variant-numeric: tabular-nums; }
+
+.weather-day-wind { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+.weather-day-temps { font-variant-numeric: tabular-nums; }
+
+.weather-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.weather-tile {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.weather-tile-label {
+  font-size: 0.625rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.weather-tile-main { font-size: 0.8125rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.weather-tile-sub { font-size: 0.6875rem; color: var(--text-muted); }
+
+.weather-err { padding: 10px 12px; color: var(--danger); font-size: 0.8125rem; }
+
+.weather-loading { padding: 10px 12px; color: var(--text-muted); font-size: 0.8125rem; }
+
+.stock-hint {
+  margin-left: auto;
+  font-size: 0.6875rem;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.stock-canvas-wrap {
+  padding: 0 4px;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.stock-canvas {
+  display: block;
+  width: 100%;
+}
+
+.stock-news {
+  border-top: 1px solid var(--hairline);
+  padding: 8px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stock-news-title {
+  font-size: 0.6875rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.stock-news-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  text-decoration: none;
+  color: var(--text);
+  font-size: 0.8125rem;
+  line-height: 1.35;
+}
+
+.stock-news-item:hover .stock-news-item-title { text-decoration: underline; }
+
+.stock-news-item-meta {
+  color: var(--text-muted);
+  font-size: 0.6875rem;
+}
+
 .followups {
   margin-top: 8px;
   display: flex;

@@ -113,10 +113,10 @@ per browser; empty values fall back to the server defaults.
 | GET | `/api/caps` | `reasoning_effort_levels` and `context_size`, from `<engine>/props` |
 | POST | `/api/chat` | chat completions, streamed, proxied from `<engine>/chat/completions` |
 | POST | `/api/followups` | `{messages}` in, `{followups: [...]}` out: asks the engine for short follow-up questions shown as clickable chips |
+| POST | `/api/narrate` | `{text}` in, `{text, narrated}` out: asks the engine for a spoken-friendly rewrite of an answer (numbers, slash words and symbols written out); used by read aloud, failures answer with the original text and `narrated: false` |
 | POST | `/api/tts` | `{text, voice}` in, mp3 out: read-aloud responses, proxied from `<tts>/audio/speech` (kokoro); empty voice falls back to `af_heart` |
 | GET | `/api/tts/voices` | `{voices: [...]}` out: the kokoro voice list for the Settings picker, normalized from strings or `{id, name}` objects; failures answer empty so the browser keeps its fallback list |
 | POST | `/api/stt` | WAV in, `{text}` out: dictation, transcribed by a wyoming STT server (`-stt`; `X-Web-Stt-Url` overrides per request) |
-| POST | `/api/narrate` | `{text}` in, `{text, narrated}` out: asks the engine for a spoken-friendly rewrite of an answer (numbers, slash words and symbols written out); used by read aloud, failures answer with the original text and `narrated: false` |
 
 Engine-specific body fields (`top_k`, `min_p`, ...) pass through untouched;
 the proxy only adds `tools` and appends messages when the tool loop runs.
@@ -143,18 +143,15 @@ When the command backend is active:
 - `/api/caps` reports no reasoning levels and no context size.
 - `/api/followups` and `/api/narrate` route through the same command.
 
-A wrapper is a few lines of shell, e.g. for a CLI that takes a prompt:
+Ready-made wrappers ship in `scripts/`:
 
 ```sh
-#!/bin/sh
-# pi-ask: jq -r '.messages[].content' request.json | pi --print --no-session
-req=$(cat)
-prompt=$(printf '%s' "$req" | jq -r '[.messages[].content] | join("\n\n")')
-exec pi --print --no-session "$prompt"
+export WEBAI_CMD=$HOME/bin/pi-ask     # pi harness (pi --print --no-session)
+export WEBAI_CMD=$HOME/bin/devin-ask  # devin CLI (devin -p --prompt-file)
 ```
 
-It needs `jq` and passes the `model` field through as the CLI's own model
-flag when it is set and not `harness`.
+Both need `jq` and pass the model field through as `--model` when it is set
+and not `harness`.
 
 ## Web tools
 
@@ -190,6 +187,11 @@ chat template does not support tools: turn the toggle off.
   conversation.
 - After each answer the engine suggests follow-up questions; they appear as
   clickable chips and send themselves as the next message.
+- **Share settings between devices** — Settings → *Share (QR)* shows a QR
+  code holding the settings encrypted (PBKDF2 + AES-GCM); type the short
+  numeric key on the other device to unlock them. The key never appears in
+  the QR, and needs a secure context (`https://` or `localhost`) for
+  WebCrypto.
 
 **Models and reasoning**
 
@@ -205,10 +207,6 @@ chat template does not support tools: turn the toggle off.
   count and context left. Context left needs the context size, which
   llama-server exposes via `/props` (`n_ctx`); other engines skip that part.
 - Settings: engine URL, API key, system prompt, temperature, max tokens.
-- **Share settings between devices** — Settings → *Share (QR)* shows a QR
-code holding the settings encrypted (PBKDF2 + AES-GCM); type the short
-numeric key on the other device to unlock them. The key never appears in the
-QR, and needs a secure context (`https://` or `localhost`) for WebCrypto.
 
 **Hands-free**
 

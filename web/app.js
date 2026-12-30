@@ -123,7 +123,7 @@ function msgUid(msg) {
 function speakableText(md) {
   let s = md;
   s = s.replace(/```([^\n`]*)\n?([\s\S]*?)(?:```|$)/g, (_m, lang, body) =>
-    isSvgCode(body, lang) ? "\n" : "\n" + body + "\n"
+    isSvgCode(body, lang) || (lang || "").toLowerCase() === "stock-chart" || (lang || "").toLowerCase() === "weather" ? "\n" : "\n" + body + "\n"
   );
   s = s.replace(/`([^`]+)`/g, "$1");
   s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
@@ -1061,6 +1061,19 @@ function sanitizeSvg(s) {
 }
 
 function codeBlock(b) {
+  const spec = stockSpec(b);
+  if (spec) {
+    // a stock-chart fence renders the interactive widget instead of code
+    return (
+      '<div class="stock-embed" data-ticker="' + esc(spec.ticker) +
+      '" data-range="' + esc(spec.range) + '"></div>'
+    );
+  }
+  const wspec = weatherSpec(b);
+  if (wspec) {
+    // a weather fence renders the interactive forecast widget instead of code
+    return '<div class="weather-embed" data-place="' + esc(wspec.place) + '"></div>';
+  }
   const svg = isSvgCode(b.code, b.lang);
   const open = svg && !closedPreviews.has(b.code);
   let html =
@@ -1269,7 +1282,7 @@ function messageView(m) {
 
 function toolDetail(a) {
   const args = a.args || {};
-  const q = String(args.query || args.url || "");
+  const q = String(args.query || args.url || args.ticker || args.place || "");
   return q.length > 70 ? q.slice(0, 67) + "..." : q;
 }
 
@@ -1285,7 +1298,12 @@ function toolActivity(m) {
 
     const name = document.createElement("span");
     name.className = "tool-name";
-    name.textContent = a.name === "web_search" ? "search" : a.name === "web_fetch" ? "fetch" : a.name;
+    name.textContent =
+      a.name === "web_search" ? "search" :
+      a.name === "web_fetch" ? "fetch" :
+      a.name === "stock_chart" ? "chart" :
+      a.name === "weather_forecast" ? "weather" :
+      a.name;
 
     const detail = document.createElement("span");
     detail.className = "tool-detail";
@@ -1299,6 +1317,1163 @@ function toolActivity(m) {
     box.appendChild(row);
   }
   return box;
+}
+
+// ------------------------------------------------------- stock charts
+
+// The stock_chart tool renders an interactive trading-view style chart. The
+// trigger is a fenced block in the answer:
+//
+//     ```stock-chart
+//     DELL
+//     ```
+//
+// (or ```stock-chart DELL 1y with an initial range). The model learns this
+// from the tool description, so it works for engine answers and for the
+// command-harness backend alike; the tool activity is only a fallback for
+// answers where the model called the tool but forgot the fence. The widget
+// then serves itself from /api/stock so the user can switch ranges (1D..MAX),
+// line/candlesticks and measure moves without going back through the model.
+
+const STOCK_RANGES = [
+  ["1d", "1D"], ["5d", "5D"], ["1wk", "1W"], ["1mo", "1M"],
+  ["ytd", "YTD"], ["1y", "1Y"], ["5y", "5Y"], ["max", "MAX"],
+];
+
+const stockWidgets = new Map(); // message uid + ":" + ticker -> widget
+
+// Parses a ```stock-chart fence: first line is "TICKER" or "TICKER range".
+function stockSpec(b) {
+  if ((b.lang || "").toLowerCase() !== "stock-chart") return null;
+  const line = (b.code || "").trim().split("\n")[0] || "";
+  const parts = line.split(/\s+/);
+  if (!parts[0] || !/^[\w.^$=-]+$/i.test(parts[0])) return null;
+  return { ticker: parts[0].toUpperCase(), range: (parts[1] || "").toLowerCase() };
+}
+
+// Tickers already covered by a fence in the answer; the activity fallback
+// must not render a second widget for them.
+function stockFenceTickers(content) {
+  const set = new Set();
+  const re = /```stock-chart[^\n]*\n([\s\S]*?)(?:```|$)/gi;
+  let m;
+  while ((m = re.exec(content || ""))) {
+    const t = (m[1] || "").trim().split(/\s+/)[0];
+    if (t) set.add(t.toUpperCase());
+  }
+  return set;
+}
+
+// Mounts the widgets for every stock-chart fence inside root. Cached widgets
+// are moved, not rebuilt, so an open chart survives re-renders.
+function mountStockEmbeds(root, m) {
+  if (!root) return;
+  for (const embed of root.querySelectorAll(".stock-embed")) {
+    const ticker = embed.dataset.ticker || "";
+    if (!ticker) continue;
+    const key = msgUid(m) + ":" + ticker;
+    let w = stockWidgets.get(key);
+    if (!w) {
+      w = createStockWidget(ticker, embed.dataset.range, m);
+      stockWidgets.set(key, w);
+    }
+    w.msg = m;
+    embed.replaceWith(w.el);
+  }
+}
+
+// Fallback trigger: a stock_chart tool call whose ticker is not already
+// fenced in the answer. Used once its result arrived.
+function stockActivity(m) {
+  if (!m.activity) return null;
+  const fenced = stockFenceTickers(messageView(m).content);
+  for (const a of m.activity) {
+    if (a.name === "stock_chart" && a.args && a.args.ticker && a.result) {
+      const t = String(a.args.ticker).toUpperCase();
+      if (!fenced.has(t)) return a;
+    }
+  }
+  return null;
+}
+
+function stockWidgetFor(m) {
+  const a = stockActivity(m);
+  if (!a) return null;
+  const ticker = String(a.args.ticker).toUpperCase();
+  const key = msgUid(m) + ":" + ticker;
+  let w = stockWidgets.get(key);
+  if (!w) {
+    w = createStockWidget(ticker, a.args.range, m);
+    stockWidgets.set(key, w);
+  }
+  w.msg = m;
+  return w.el;
+}
+
+function stockPrice(v, digits) {
+  if (typeof v !== "number" || !isFinite(v)) return "";
+  const d = digits !== undefined ? digits : Math.abs(v) >= 100 ? 2 : Math.abs(v) >= 1 ? 2 : 4;
+  return v.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+}
+
+function stockPct(v) {
+  return (v >= 0 ? "+" : "") + v.toFixed(2) + "%";
+}
+
+// Human duration for the measure tool: "3d", "5h", "12m".
+function stockDur(secs) {
+  if (secs >= 172800) return Math.round(secs / 86400) + "d";
+  if (secs >= 3600) return Math.round(secs / 3600) + "h";
+  return Math.max(1, Math.round(secs / 60)) + "m";
+}
+
+function createStockWidget(ticker, defRange, msg) {
+  const saved = (msg && msg.stockViews && msg.stockViews[ticker]) || null;
+  const valid = (r) => STOCK_RANGES.some(([v]) => v === r);
+  const view = {
+    range: saved && valid(saved.range) ? saved.range : valid(defRange) ? defRange : "1mo",
+    type: saved && saved.type === "candle" ? "candle" : "line",
+  };
+
+  const w = {
+    ticker, msg, view,
+    data: null, loadId: 0, loading: false, err: "",
+    hover: -1, drag: null, measure: null, geom: null,
+    expanded: false,
+  };
+
+  const el = document.createElement("div");
+  el.className = "stock-widget";
+
+  // header: symbol, name, price and change
+  const head = document.createElement("div");
+  head.className = "stock-head";
+  const sym = document.createElement("span");
+  sym.className = "stock-sym";
+  sym.textContent = ticker;
+  const nameEl = document.createElement("span");
+  nameEl.className = "stock-name";
+  const priceEl = document.createElement("span");
+  priceEl.className = "stock-price";
+  const chgEl = document.createElement("span");
+  chgEl.className = "stock-chg";
+  head.append(sym, nameEl, priceEl, chgEl);
+
+  // toolbar: range buttons + chart type toggle
+  const bar = document.createElement("div");
+  bar.className = "stock-bar";
+  const ranges = document.createElement("div");
+  ranges.className = "stock-ranges";
+  for (const [val, label] of STOCK_RANGES) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "stock-range";
+    b.textContent = label;
+    b.dataset.range = val;
+    b.addEventListener("click", () => {
+      if (view.range === val) return;
+      view.range = val;
+      w.measure = null;
+      w.hover = -1;
+      stockSaveView(w);
+      stockLoad(w);
+    });
+    ranges.appendChild(b);
+  }
+  const typeBtn = document.createElement("button");
+  typeBtn.type = "button";
+  typeBtn.className = "stock-type";
+  typeBtn.title = "Switch between line and candlestick chart";
+  typeBtn.addEventListener("click", () => {
+    view.type = view.type === "line" ? "candle" : "line";
+    stockSaveView(w);
+    w.redraw();
+  });
+  const expandBtn = document.createElement("button");
+  expandBtn.type = "button";
+  expandBtn.className = "stock-type stock-expand";
+  expandBtn.title = "Expand the chart to the full window";
+  expandBtn.textContent = "expand";
+  expandBtn.addEventListener("click", () => {
+    w.expanded = !w.expanded;
+    el.classList.toggle("expanded", w.expanded);
+    document.body.classList.toggle("stock-expanded", w.expanded);
+    expandBtn.textContent = w.expanded ? "collapse" : "expand";
+    expandBtn.title = w.expanded ? "Back to the message" : "Expand the chart to the full window";
+    w.redraw();
+  });
+  const hint = document.createElement("span");
+  hint.className = "stock-hint";
+  hint.textContent = "drag to measure";
+  bar.append(ranges, typeBtn, expandBtn, hint);
+
+  // chart canvas
+  const wrap = document.createElement("div");
+  wrap.className = "stock-canvas-wrap";
+  const canvas = document.createElement("canvas");
+  canvas.className = "stock-canvas";
+  wrap.appendChild(canvas);
+
+  // news
+  const newsEl = document.createElement("div");
+  newsEl.className = "stock-news";
+  newsEl.hidden = true;
+
+  el.append(head, bar, wrap, newsEl);
+  w.el = el;
+  w.canvas = canvas;
+
+  // ---- interactions ----------------------------------------------------
+
+  const pointers = new Map(); // active pointer x positions, for pinch zoom
+  let pinch = null;
+
+  // Clamp/shift a [i0, i1] window onto the candles and store it (or clear it
+  // when the window covers everything again).
+  function applyZoom(i0, i1) {
+    const n = (w.data && w.data.candles.length) || 0;
+    if (!n) return;
+    let span = Math.max(3, Math.min(n - 1, i1 - i0));
+    if (i0 < 0) i0 = 0;
+    if (i0 + span > n - 1) i0 = n - 1 - span;
+    w.zoom = span >= n - 1 ? null : { i0, i1: i0 + span };
+  }
+
+  // Zoom around the candle under pixel px by the given factor.
+  function zoomAt(px, factor) {
+    const g = w.geom;
+    const n = (w.data && w.data.candles.length) || 0;
+    if (!g || !n) return;
+    const cur = w.zoom || { i0: 0, i1: n - 1 };
+    const span = cur.i1 - cur.i0;
+    const f = Math.max(0, Math.min(1, (px - g.padL) / g.plotW));
+    const anchor = cur.i0 + f * span;
+    applyZoom(anchor - f * span * factor, anchor + (1 - f) * span * factor);
+    w.redraw();
+  }
+
+  canvas.addEventListener("wheel", (e) => {
+    if (!w.data) return;
+    e.preventDefault();
+    zoomAt(e.offsetX, e.deltaY < 0 ? 0.82 : 1.22);
+  }, { passive: false });
+
+  canvas.addEventListener("dblclick", () => {
+    if (w.zoom) {
+      w.zoom = null;
+      w.redraw();
+    }
+  });
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (!w.geom) return;
+    canvas.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, e.offsetX);
+    if (pointers.size === 2) {
+      // second finger down: pinch zoom wins over measuring
+      const [a, b] = [...pointers.values()];
+      pinch = { d0: Math.max(8, Math.abs(a - b)) };
+      w.drag = null;
+      w.measure = null;
+      w.redraw();
+      return;
+    }
+    if (e.shiftKey && w.zoom) {
+      w.drag = { pan: true, x0: e.offsetX, z: { i0: w.zoom.i0, i1: w.zoom.i1 } };
+      return;
+    }
+    w.drag = { x0: e.offsetX, i0: w.geom.idxAt(e.offsetX) };
+    w.measure = { a: w.drag.i0, b: w.drag.i0 };
+    w.redraw();
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!w.geom) return;
+    if (pointers.has(e.pointerId)) pointers.set(e.pointerId, e.offsetX);
+    if (pinch && pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      const d = Math.max(8, Math.abs(a - b));
+      zoomAt((a + b) / 2, pinch.d0 / d);
+      return;
+    }
+    const i = w.geom.idxAt(e.offsetX);
+    if (w.drag && w.drag.pan) {
+      const span = w.drag.z.i1 - w.drag.z.i0;
+      const dBars = (e.offsetX - w.drag.x0) / w.geom.step;
+      const i0 = Math.max(0, Math.min(w.data.candles.length - 1 - span, w.drag.z.i0 - dBars));
+      applyZoom(i0, i0 + span);
+      w.redraw();
+    } else if (w.drag) {
+      w.measure = { a: w.drag.i0, b: i };
+    } else {
+      w.hover = i;
+    }
+    w.redraw();
+  });
+  canvas.addEventListener("pointerup", (e) => {
+    pointers.delete(e.pointerId);
+    if (pointers.size < 2) pinch = null;
+    if (w.drag && !w.drag.pan && Math.abs(e.offsetX - w.drag.x0) < 4) w.measure = null; // plain click clears
+    w.drag = null;
+    w.redraw();
+  });
+  canvas.addEventListener("pointercancel", (e) => {
+    pointers.delete(e.pointerId);
+    if (pointers.size < 2) pinch = null;
+    w.drag = null;
+    w.redraw();
+  });
+  canvas.addEventListener("pointerleave", () => {
+    if (w.drag) return;
+    w.hover = -1;
+    w.redraw();
+  });
+
+  // Escape collapses an expanded chart back into the message
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && w.expanded) expandBtn.click();
+  });
+
+  // keep the canvas crisp on resize; coalesce with rAF
+  let roQueued = false;
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => {
+      if (roQueued) return;
+      roQueued = true;
+      requestAnimationFrame(() => {
+        roQueued = false;
+        w.redraw();
+      });
+    });
+    ro.observe(wrap);
+  }
+
+  w.redraw = () => drawStock(w);
+  w.load = () => stockLoad(w);
+  stockLoad(w);
+  return w;
+}
+
+function stockSaveView(w) {
+  if (w.msg) {
+    w.msg.stockViews = w.msg.stockViews || {};
+    w.msg.stockViews[w.ticker] = { range: w.view.range, type: w.view.type };
+    persist();
+  }
+}
+
+async function stockLoad(w) {
+  const id = ++w.loadId;
+  w.loading = true;
+  w.err = "";
+  w.redraw();
+  try {
+    const res = await fetch("/api/stock?ticker=" + encodeURIComponent(w.ticker) + "&range=" + w.view.range);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    if (id !== w.loadId) return; // a newer range switch won
+    w.data = data;
+    w.zoom = null; // new data resets the zoom window
+    w.loading = false;
+    stockUpdateHead(w, data);
+    stockRenderNews(w, data.news || []);
+  } catch (err) {
+    if (id !== w.loadId) return;
+    w.loading = false;
+    w.err = err.message || String(err);
+  }
+  w.redraw();
+}
+
+function stockUpdateHead(w, data) {
+  const el = w.el;
+  const nameEl = el.querySelector(".stock-name");
+  const priceEl = el.querySelector(".stock-price");
+  const chgEl = el.querySelector(".stock-chg");
+  if (data.name) nameEl.textContent = data.name;
+  const cur = data.currency ? " " + data.currency : "";
+  priceEl.textContent = stockPrice(data.price) + cur;
+  const sign = data.change >= 0 ? "+" : "";
+  chgEl.textContent = sign + stockPrice(data.change) + " (" + sign + data.changePct.toFixed(2) + "%)" ;
+  chgEl.classList.toggle("up", data.change >= 0);
+  chgEl.classList.toggle("down", data.change < 0);
+}
+
+function stockRenderNews(w, items) {
+  const box = w.el.querySelector(".stock-news");
+  box.innerHTML = "";
+  if (!items.length) {
+    box.hidden = true;
+    return;
+  }
+  const title = document.createElement("div");
+  title.className = "stock-news-title";
+  title.textContent = "news";
+  box.appendChild(title);
+  for (const it of items) {
+    const a = document.createElement("a");
+    a.className = "stock-news-item";
+    a.href = it.link || "#";
+    if (it.link) {
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+    }
+    const t = document.createElement("span");
+    t.className = "stock-news-item-title";
+    t.textContent = it.title;
+    const meta = document.createElement("span");
+    meta.className = "stock-news-item-meta";
+    let when = "";
+    if (it.time) {
+      when = new Date(it.time * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    }
+    meta.textContent = [it.publisher, when].filter(Boolean).join(" · ");
+    a.append(t, meta);
+    box.appendChild(a);
+  }
+  box.hidden = false;
+}
+
+// nice grid step covering the given span in ~target bands
+function stockNiceStep(span, target) {
+  const raw = span / target;
+  if (!(raw > 0)) return 1;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 2.5, 5, 10]) {
+    if (mag * m >= raw) return mag * m;
+  }
+  return mag * 10;
+}
+
+function drawStock(w) {
+  const cv = w.canvas;
+  const wrap = cv.parentElement;
+  const css = getComputedStyle(document.documentElement);
+  const colText = css.getPropertyValue("--text").trim() || "#ddd";
+  const colMuted = css.getPropertyValue("--text-muted").trim() || "#999";
+  const colHair = css.getPropertyValue("--hairline").trim() || "rgba(255,255,255,.1)";
+  const colAccent = css.getPropertyValue("--accent").trim() || "#48f";
+  const colUp = css.getPropertyValue("--hl-string").trim() || "#4c6";
+  const colDown = css.getPropertyValue("--danger").trim() || "#e55";
+  const colSurface = css.getPropertyValue("--surface").trim() || "#222";
+
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(200, wrap.clientWidth);
+  // expanded charts fill the window; inline ones keep a fixed height
+  const H = w.expanded ? Math.max(220, wrap.clientHeight) : 300;
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(H * dpr);
+  cv.style.width = W + "px";
+  cv.style.height = H + "px";
+  const g = cv.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.font = "11px ui-sans-serif, system-ui, sans-serif";
+
+  // status states without data
+  if (w.loading && !w.data) {
+    g.fillStyle = colMuted;
+    g.fillText("loading " + w.ticker + "…", 12, 24);
+    return;
+  }
+  if (w.err && !w.data) {
+    g.fillStyle = colDown;
+    g.fillText(w.ticker + ": " + w.err, 12, 24);
+    return;
+  }
+  const candles = (w.data && w.data.candles) || [];
+  if (!candles.length) {
+    g.fillStyle = colMuted;
+    g.fillText("no data for " + w.ticker, 12, 24);
+    return;
+  }
+
+  const padL = 10, padR = 62, padT = 26, padB = 22;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const n = candles.length;
+  // visible zoom window, in absolute candle indices
+  const z0 = w.zoom ? Math.max(0, w.zoom.i0) : 0;
+  const z1 = w.zoom ? Math.min(n - 1, w.zoom.i1) : n - 1;
+  const span = Math.max(1, z1 - z0);
+  const step = plotW / (span + 1);
+  const xAt = (i) => padL + (i - z0 + 0.5) * step;
+
+  let lo = Infinity, hi = -Infinity;
+  for (let i = Math.max(0, Math.floor(z0)); i <= Math.min(n - 1, Math.ceil(z1)); i++) {
+    const c = candles[i];
+    const h = w.view.type === "candle" ? c[2] : c[4];
+    const l = w.view.type === "candle" ? c[3] : c[4];
+    if (h > hi) hi = h;
+    if (l < lo) lo = l;
+  }
+  if (hi === lo) { hi += 0.5; lo -= 0.5; }
+  const pad = (hi - lo) * 0.06;
+  hi += pad; lo -= pad;
+  const yAt = (p) => padT + ((hi - p) / (hi - lo)) * plotH;
+
+  w.geom = {
+    n,
+    padL,
+    plotW,
+    step,
+    idxAt: (px) =>
+      Math.max(Math.ceil(z0), Math.min(Math.floor(z1), Math.round((px - padL) / step - 0.5 + z0))),
+  };
+
+  // horizontal grid + price labels
+  const gridStep = stockNiceStep(hi - lo, 4);
+  g.strokeStyle = colHair;
+  g.fillStyle = colMuted;
+  g.textAlign = "left";
+  g.textBaseline = "middle";
+  g.lineWidth = 1;
+  for (let p = Math.ceil(lo / gridStep) * gridStep; p <= hi; p += gridStep) {
+    const y = Math.round(yAt(p)) + 0.5;
+    g.beginPath();
+    g.moveTo(padL, y);
+    g.lineTo(W - padR, y);
+    g.stroke();
+    g.fillText(stockPrice(p), W - padR + 6, y);
+  }
+
+  // time axis labels (~5 evenly spaced)
+  const intraday = w.view.range === "1d" || w.view.range === "5d";
+  const fmtTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+  const fmtDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+  const fmtDateY = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "2-digit" });
+  const withYear = w.view.range === "5y" || w.view.range === "max" || (candles[0][0] && new Date(candles[0][0] * 1000).getFullYear() !== new Date(candles[n - 1][0] * 1000).getFullYear());
+  g.textAlign = "center";
+  g.textBaseline = "top";
+  const iFirst = Math.max(0, Math.floor(z0));
+  const iLast = Math.min(n - 1, Math.ceil(z1));
+  const visCount = iLast - iFirst + 1;
+  const tickCount = Math.min(5, visCount);
+  for (let k = 0; k < tickCount; k++) {
+    const i = iFirst + Math.round((k * (visCount - 1)) / Math.max(1, tickCount - 1));
+    const d = new Date(candles[i][0] * 1000);
+    const label = intraday ? fmtTime.format(d) : withYear ? fmtDateY.format(d) : fmtDate.format(d);
+    g.fillText(label, Math.max(padL + 18, Math.min(W - padR - 18, xAt(i))), H - padB + 6);
+  }
+
+  // series (clipped to the plot so a zoomed window never bleeds out)
+  g.save();
+  g.beginPath();
+  g.rect(padL, 0, plotW, H);
+  g.clip();
+  if (w.view.type === "candle") {
+    const bw = Math.max(1, Math.min(9, step * 0.7));
+    for (let i = iFirst; i <= iLast; i++) {
+      const [, o, h, l, c] = candles[i];
+      const upBar = c >= o;
+      const col = upBar ? colUp : colDown;
+      const x = xAt(i);
+      g.strokeStyle = col;
+      g.beginPath();
+      g.moveTo(x, yAt(h));
+      g.lineTo(x, yAt(l));
+      g.stroke();
+      const yO = yAt(o), yC = yAt(c);
+      const top = Math.min(yO, yC);
+      const hgt = Math.max(1, Math.abs(yO - yC));
+      g.fillStyle = col;
+      g.fillRect(x - bw / 2, top, bw, hgt);
+    }
+  } else {
+    g.beginPath();
+    for (let i = iFirst; i <= iLast; i++) {
+      const x = xAt(i), y = yAt(candles[i][4]);
+      if (i === iFirst) g.moveTo(x, y);
+      else g.lineTo(x, y);
+    }
+    g.strokeStyle = colAccent;
+    g.lineWidth = 1.6;
+    g.stroke();
+    // soft area fill under the line
+    g.lineTo(xAt(iLast), padT + plotH);
+    g.lineTo(xAt(iFirst), padT + plotH);
+    g.closePath();
+    g.globalAlpha = 0.12;
+    g.fillStyle = colAccent;
+    g.fill();
+    g.globalAlpha = 1;
+    g.lineWidth = 1;
+  }
+  g.restore();
+
+  // last price dashed line + axis chip
+  const last = candles[n - 1][4];
+  const yLast = yAt(last);
+  g.save();
+  g.setLineDash([3, 3]);
+  g.strokeStyle = colMuted;
+  g.beginPath();
+  g.moveTo(padL, yLast);
+  g.lineTo(W - padR, yLast);
+  g.stroke();
+  g.restore();
+  const chipText = stockPrice(last);
+  const chipW = g.measureText(chipText).width + 10;
+  g.fillStyle = colAccent;
+  g.fillRect(W - padR + 2, yLast - 8, chipW, 16);
+  g.fillStyle = css.getPropertyValue("--accent-ink").trim() || "#fff";
+  g.textAlign = "left";
+  g.textBaseline = "middle";
+  g.fillText(chipText, W - padR + 7, yLast);
+
+  // measure band
+  if (w.measure && w.measure.a !== w.measure.b) {
+    const a = Math.min(w.measure.a, w.measure.b);
+    const b = Math.max(w.measure.a, w.measure.b);
+    const x0 = xAt(a) - step / 2, x1 = xAt(b) + step / 2;
+    g.save();
+    g.beginPath();
+    g.rect(padL, 0, plotW, H);
+    g.clip();
+    g.globalAlpha = 0.12;
+    g.fillStyle = colAccent;
+    g.fillRect(x0, padT, x1 - x0, plotH);
+    g.globalAlpha = 1;
+    g.strokeStyle = colAccent;
+    g.strokeRect(x0 + 0.5, padT + 0.5, x1 - x0 - 1, plotH - 1);
+    g.restore();
+
+    const ca = candles[a], cb = candles[b];
+    const dPrice = cb[4] - ca[4];
+    const dPct = ca[4] ? (dPrice / ca[4]) * 100 : 0;
+    const secs = Math.abs(cb[0] - ca[0]);
+    const sign = dPrice >= 0 ? "+" : "";
+    const label = sign + stockPrice(dPrice) + " (" + sign + dPct.toFixed(2) + "%) · " + (b - a) + " bars · " + stockDur(secs);
+    g.textAlign = "left";
+    g.textBaseline = "middle";
+    const tw = g.measureText(label).width + 14;
+    const lx = Math.max(padL, Math.min(W - padR - tw, (x0 + x1) / 2 - tw / 2));
+    g.fillStyle = colSurface;
+    g.strokeStyle = colAccent;
+    g.beginPath();
+    g.roundRect(lx, 4, tw, 18, 4);
+    g.fill();
+    g.stroke();
+    g.fillStyle = dPrice >= 0 ? colUp : colDown;
+    g.fillText(label, lx + 7, 13);
+  }
+
+  // crosshair + OHLC legend
+  const rawIdx = w.drag && w.measure ? w.measure.b : w.hover;
+  const idx = Math.max(iFirst, Math.min(iLast, rawIdx));
+  if (idx >= 0 && idx < n) {
+    const [, o, h, l, c] = candles[idx];
+    const x = xAt(idx), y = yAt(c);
+    g.save();
+    g.setLineDash([4, 4]);
+    g.strokeStyle = colMuted;
+    g.beginPath();
+    g.moveTo(x, padT);
+    g.lineTo(x, padT + plotH);
+    g.moveTo(padL, y);
+    g.lineTo(W - padR, y);
+    g.stroke();
+    g.restore();
+    // price chip at the crosshair
+    const pt = stockPrice(c);
+    const pw = g.measureText(pt).width + 10;
+    g.fillStyle = colText;
+    g.fillRect(W - padR + 2, y - 8, pw, 16);
+    g.fillStyle = colSurface;
+    g.textAlign = "left";
+    g.fillText(pt, W - padR + 7, y);
+
+    const prev = idx > 0 ? candles[idx - 1][4] : o;
+    const dp = prev ? ((c - prev) / prev) * 100 : 0;
+    const d = new Date(candles[idx][0] * 1000);
+    const when = intraday
+      ? fmtTime.format(d)
+      : fmtDate.format(d) + (withYear ? " " + d.getFullYear() : "");
+    g.fillStyle = colText;
+    g.textBaseline = "middle";
+    g.fillText(
+      w.ticker + " · " + when +
+      "  O " + stockPrice(o) + "  H " + stockPrice(h) +
+      "  L " + stockPrice(l) + "  C " + stockPrice(c) +
+      "  " + (dp >= 0 ? "+" : "") + dp.toFixed(2) + "%",
+      padL, 13
+    );
+  }
+
+  // toolbar state reflects the widget
+  for (const b of w.el.querySelectorAll(".stock-range")) {
+    b.classList.toggle("active", b.dataset.range === w.view.range);
+  }
+  const typeBtn = w.el.querySelector(".stock-type");
+  if (typeBtn) typeBtn.textContent = w.view.type === "line" ? "candlesticks" : "line";
+  const hintEl = w.el.querySelector(".stock-hint");
+  if (hintEl) {
+    hintEl.textContent = w.zoom
+      ? "drag to measure · shift-drag pans · double-click resets"
+      : "drag to measure · scroll to zoom";
+  }
+}
+
+// ------------------------------------------------------- weather widget
+
+// The weather_forecast tool renders an interactive forecast widget. The
+// trigger is a fenced block in the answer:
+//
+//     ```weather
+//     Dublin
+//     ```
+//
+// like the stock chart: the model learns this from the tool description, and
+// the tool activity is only a fallback for answers where the model called the
+// tool but forgot the fence. The widget serves itself from /api/weather
+// (Open-Meteo + NOAA space weather) and offers today / this week / next
+// 10-days views plus tiles for humidity, wind, pressure, visibility,
+// precipitation, sun position, air quality and space weather.
+
+const WEATHER_VIEWS = [["today", "Today"], ["week", "This week"], ["10d", "10 days"]];
+
+const weatherWidgets = new Map(); // message uid + ":" + place -> widget
+
+// WMO weather interpretation codes -> [description, emoji]
+const WEATHER_CODES = {
+  0: ["Clear sky", "☀️"], 1: ["Mainly clear", "🌤️"], 2: ["Partly cloudy", "⛅"], 3: ["Overcast", "☁️"],
+  45: ["Fog", "🌫️"], 48: ["Rime fog", "🌫️"],
+  51: ["Light drizzle", "🌦️"], 53: ["Drizzle", "🌦️"], 55: ["Dense drizzle", "🌧️"],
+  56: ["Freezing drizzle", "🌧️"], 57: ["Dense freezing drizzle", "🌧️"],
+  61: ["Light rain", "🌦️"], 63: ["Rain", "🌧️"], 65: ["Heavy rain", "🌧️"],
+  66: ["Freezing rain", "🌧️"], 67: ["Heavy freezing rain", "🌧️"],
+  71: ["Light snow", "🌨️"], 73: ["Snow", "🌨️"], 75: ["Heavy snow", "❄️"], 77: ["Snow grains", "🌨️"],
+  80: ["Light showers", "🌦️"], 81: ["Showers", "🌧️"], 82: ["Heavy showers", "🌧️"],
+  85: ["Snow showers", "🌨️"], 86: ["Heavy snow showers", "❄️"],
+  95: ["Thunderstorm", "⛈️"], 96: ["Thunderstorm, hail", "⛈️"], 99: ["Thunderstorm, heavy hail", "⛈️"],
+};
+
+function weatherCodeInfo(code) {
+  return WEATHER_CODES[code] || ["Unknown", "❔"];
+}
+
+function windCardinalJs(deg) {
+  const dirs = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+    "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+  return dirs[Math.round((((deg % 360) + 360) % 360) / 22.5) % 16];
+}
+
+function wnum(o, k) {
+  const v = o && o[k];
+  return typeof v === "number" ? v : 0;
+}
+
+// Parses a ```weather fence: the first line is the place name.
+function weatherSpec(b) {
+  if ((b.lang || "").toLowerCase() !== "weather") return null;
+  const line = (b.code || "").trim().split("\n")[0].trim();
+  if (!line || line.length > 60) return null;
+  return { place: line };
+}
+
+// Places already covered by a fence in the answer; the activity fallback
+// must not render a second widget for them.
+function weatherFencePlaces(content) {
+  const set = new Set();
+  const re = /```weather[^\n]*\n([\s\S]*?)(?:```|$)/gi;
+  let m;
+  while ((m = re.exec(content || ""))) {
+    const p = (m[1] || "").trim().split("\n")[0].trim();
+    if (p) set.add(p.toLowerCase());
+  }
+  return set;
+}
+
+// Mounts the widgets for every weather fence inside root. Cached widgets
+// are moved, not rebuilt, so an open widget survives re-renders.
+function mountWeatherEmbeds(root, m) {
+  if (!root) return;
+  for (const embed of root.querySelectorAll(".weather-embed")) {
+    const place = embed.dataset.place || "";
+    if (!place) continue;
+    const key = msgUid(m) + ":" + place;
+    let w = weatherWidgets.get(key);
+    if (!w) {
+      w = createWeatherWidget(place, m);
+      weatherWidgets.set(key, w);
+    }
+    w.msg = m;
+    embed.replaceWith(w.el);
+  }
+}
+
+// Fallback trigger: a weather_forecast tool call whose place is not already
+// fenced in the answer. Used once its result arrived.
+function weatherActivity(m) {
+  if (!m.activity) return null;
+  const fenced = weatherFencePlaces(messageView(m).content);
+  for (const a of m.activity) {
+    if (a.name === "weather_forecast" && a.args && a.args.place && a.result) {
+      const p = String(a.args.place).toLowerCase();
+      if (!fenced.has(p)) return a;
+    }
+  }
+  return null;
+}
+
+function weatherWidgetFor(m) {
+  const a = weatherActivity(m);
+  if (!a) return null;
+  const place = String(a.args.place);
+  const key = msgUid(m) + ":" + place;
+  let w = weatherWidgets.get(key);
+  if (!w) {
+    w = createWeatherWidget(place, m);
+    weatherWidgets.set(key, w);
+  }
+  return w.el;
+}
+
+function weatherSaveView(w) {
+  if (w.msg) {
+    w.msg.weatherViews = w.msg.weatherViews || {};
+    w.msg.weatherViews[w.place] = w.view;
+    persist();
+  }
+}
+
+function createWeatherWidget(place, msg) {
+  const saved = (msg && msg.weatherViews && msg.weatherViews[place]) || "";
+  const w = {
+    place, msg,
+    view: WEATHER_VIEWS.some(([v]) => v === saved) ? saved : "today",
+    data: null, loadId: 0, err: "", hover: -1,
+    canvas: null, geom: null,
+  };
+
+  const el = document.createElement("div");
+  el.className = "weather-widget";
+
+  const head = document.createElement("div");
+  head.className = "weather-head";
+  const iconEl = document.createElement("span");
+  iconEl.className = "weather-icon";
+  iconEl.textContent = "⛅";
+  const placeEl = document.createElement("span");
+  placeEl.className = "weather-place";
+  placeEl.textContent = place;
+  const tempEl = document.createElement("span");
+  tempEl.className = "weather-temp";
+  const descEl = document.createElement("span");
+  descEl.className = "weather-desc";
+  head.append(iconEl, placeEl, tempEl, descEl);
+
+  const bar = document.createElement("div");
+  bar.className = "weather-bar";
+  const views = document.createElement("div");
+  views.className = "weather-views";
+  for (const [val, label] of WEATHER_VIEWS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "weather-view";
+    b.textContent = label;
+    b.dataset.view = val;
+    b.addEventListener("click", () => {
+      if (w.view === val) return;
+      w.view = val;
+      w.hover = -1;
+      weatherSaveView(w);
+      renderWeatherBody(w);
+    });
+    views.appendChild(b);
+  }
+  bar.appendChild(views);
+
+  const body = document.createElement("div");
+  body.className = "weather-body";
+
+  el.append(head, bar, body);
+  w.el = el;
+  w.head = { icon: iconEl, place: placeEl, temp: tempEl, desc: descEl };
+  w.body = body;
+
+  w.redraw = () => {
+    if (w.canvas) drawWeather(w);
+  };
+
+  // keep the canvas crisp on resize; coalesce with rAF
+  let roQueued = false;
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => {
+      if (roQueued) return;
+      roQueued = true;
+      requestAnimationFrame(() => {
+        roQueued = false;
+        if (w.canvas) drawWeather(w);
+      });
+    });
+    ro.observe(el);
+  }
+
+  weatherLoad(w);
+  return w;
+}
+
+async function weatherLoad(w) {
+  const id = ++w.loadId;
+  w.err = "";
+  try {
+    const res = await fetch("/api/weather?place=" + encodeURIComponent(w.place));
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    if (id !== w.loadId) return;
+    w.data = data;
+    const cur = data.current || {};
+    const [desc, icon] = weatherCodeInfo(cur.weather_code != null ? Math.round(cur.weather_code) : 0);
+    w.head.icon.textContent = icon;
+    w.head.place.textContent = data.place + (data.country ? " · " + data.country : "");
+    w.head.temp.textContent = Math.round(wnum(cur, "temperature_2m")) + "°C";
+    const when = String(data.localTime || "").slice(11);
+    w.head.desc.textContent = desc + (when ? " · " + when + " local" : "");
+  } catch (err) {
+    if (id !== w.loadId) return;
+    w.err = err.message || String(err);
+  }
+  renderWeatherBody(w);
+}
+
+function renderWeatherBody(w) {
+  const body = w.body;
+  body.innerHTML = "";
+  w.canvas = null;
+  w.geom = null;
+
+  for (const b of w.el.querySelectorAll(".weather-view")) {
+    b.classList.toggle("active", b.dataset.view === w.view);
+  }
+
+  if (w.err && !w.data) {
+    const e = document.createElement("div");
+    e.className = "weather-err";
+    e.textContent = w.place + ": " + w.err;
+    body.appendChild(e);
+    return;
+  }
+  if (!w.data) {
+    const l = document.createElement("div");
+    l.className = "weather-loading";
+    l.textContent = "loading weather for " + w.place + "…";
+    body.appendChild(l);
+    return;
+  }
+
+  if (w.view === "today") {
+    const wrap = document.createElement("div");
+    wrap.className = "weather-canvas-wrap";
+    const cv = document.createElement("canvas");
+    cv.className = "weather-canvas";
+    wrap.appendChild(cv);
+    body.appendChild(wrap);
+    w.canvas = cv;
+    cv.addEventListener("pointermove", (e) => {
+      if (!w.geom) return;
+      w.hover = w.geom.idxAt(e.offsetX);
+      drawWeather(w);
+    });
+    cv.addEventListener("pointerleave", () => {
+      w.hover = -1;
+      drawWeather(w);
+    });
+    requestAnimationFrame(() => drawWeather(w));
+  } else {
+    const days = document.createElement("div");
+    days.className = "weather-days";
+    const list = (w.data.daily || []).slice(0, w.view === "week" ? 7 : 10);
+    list.forEach((row, i) => days.appendChild(weatherDayRow(w, row, i)));
+    body.appendChild(days);
+  }
+
+  body.appendChild(weatherTiles(w, w.data));
+}
+
+function weatherDayRow(w, row, idx) {
+  const el = document.createElement("div");
+  el.className = "weather-day";
+  const when = document.createElement("span");
+  when.className = "weather-day-when";
+  when.textContent = idx === 0 ? "Today" : idx === 1 ? "Tomorrow" :
+    new Date(row.date + "T00:00:00").toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+  const cond = document.createElement("span");
+  cond.className = "weather-day-cond";
+  cond.textContent = (row.icon || "") + " " + (row.desc || "");
+  const precip = document.createElement("span");
+  precip.className = "weather-day-precip";
+  precip.textContent = "💧 " + (row.precipProb != null ? row.precipProb + "%" : "–");
+  const wind = document.createElement("span");
+  wind.className = "weather-day-wind";
+  wind.textContent = "💨 " + Math.round(wnum(row, "windMax")) + " km/h";
+  const temps = document.createElement("span");
+  temps.className = "weather-day-temps";
+  temps.textContent = Math.round(wnum(row, "tmin")) + "–" + Math.round(wnum(row, "tmax")) + "°C";
+  el.append(when, cond, precip, wind, temps);
+  return el;
+}
+
+function weatherTiles(w, d) {
+  const grid = document.createElement("div");
+  grid.className = "weather-tiles";
+  const cur = d.current || {};
+  const sun = d.sun || {};
+  const air = d.air || null;
+  const space = d.space || null;
+  const today = (d.daily || [])[0] || {};
+  const tile = (label, main, sub) => {
+    const t = document.createElement("div");
+    t.className = "weather-tile";
+    const l = document.createElement("span");
+    l.className = "weather-tile-label";
+    l.textContent = label;
+    const m = document.createElement("span");
+    m.className = "weather-tile-main";
+    m.textContent = main;
+    t.append(l, m);
+    if (sub) {
+      const s = document.createElement("span");
+      s.className = "weather-tile-sub";
+      s.textContent = sub;
+      t.appendChild(s);
+    }
+    grid.appendChild(t);
+  };
+  tile("humidity", Math.round(wnum(cur, "relative_humidity_2m")) + "%");
+  tile("wind", Math.round(wnum(cur, "wind_speed_10m")) + " km/h " + windCardinalJs(wnum(cur, "wind_direction_10m")),
+    "gusts " + Math.round(wnum(cur, "wind_gusts_10m")) + " km/h");
+  tile("pressure", Math.round(wnum(cur, "pressure_msl")) + " hPa");
+  tile("visibility", (wnum(cur, "visibility") / 1000).toFixed(1) + " km");
+  tile("precipitation", wnum(cur, "precipitation").toFixed(1) + " mm now");
+  tile("cloud", Math.round(wnum(cur, "cloud_cover")) + "%");
+  tile("UV", Math.round(wnum(today, "uvMax")) + " max today");
+  tile("sun", "↑ " + String(sun.sunrise || "?").slice(11) + "  ↓ " + String(sun.sunset || "?").slice(11),
+    "alt " + wnum(sun, "altitude") + "° · az " + Math.round(wnum(sun, "azimuth")) + "°");
+  tile("air quality", air ? "AQI " + Math.round(wnum(air, "aqi")) : "n/a",
+    air ? "pm2.5 " + wnum(air, "pm25") + " · pm10 " + wnum(air, "pm10") + " · O₃ " + Math.round(wnum(air, "ozone")) : "");
+  tile("space weather", space && space.kp != null ? "Kp " + space.kp : "n/a",
+    space && space.wind != null ? "solar wind " + Math.round(space.wind) + " km/s" : "");
+  return grid;
+}
+
+// today's hourly temperature line with precipitation-probability bars
+function drawWeather(w) {
+  const cv = w.canvas;
+  if (!cv || !cv.parentElement || !w.data) return;
+  const wrap = cv.parentElement;
+  const css = getComputedStyle(document.documentElement);
+  const colText = css.getPropertyValue("--text").trim() || "#ddd";
+  const colMuted = css.getPropertyValue("--text-muted").trim() || "#999";
+  const colAccent = css.getPropertyValue("--accent").trim() || "#48f";
+
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(200, wrap.clientWidth);
+  const H = 170;
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(H * dpr);
+  cv.style.width = W + "px";
+  cv.style.height = H + "px";
+  const g = cv.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.font = "11px ui-sans-serif, system-ui, sans-serif";
+
+  // hourly times are local ("YYYY-MM-DDTHH:00"); keep today's day only
+  const today = (w.data.daily || [])[0] ? w.data.daily[0].date : "";
+  const hours = (w.data.hourly || []).filter((h) => !today || String(h.time).slice(0, 10) === today);
+  const n = hours.length;
+  if (!n) {
+    g.fillStyle = colMuted;
+    g.fillText("no hourly data for today", 12, 24);
+    return;
+  }
+
+  const padL = 10, padR = 40, padT = 24, padB = 22;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  let lo = Infinity, hi = -Infinity;
+  for (const h of hours) {
+    if (h.temp > hi) hi = h.temp;
+    if (h.temp < lo) lo = h.temp;
+  }
+  if (hi === lo) { hi += 1; lo -= 1; }
+  const pad = (hi - lo) * 0.12;
+  hi += pad;
+  lo -= pad;
+  const step = plotW / n;
+  const xAt = (i) => padL + (i + 0.5) * step;
+  const yAt = (t) => padT + ((hi - t) / (hi - lo)) * plotH;
+
+  // precipitation probability bars
+  const bw = Math.max(1, step * 0.35);
+  g.fillStyle = colAccent;
+  for (let i = 0; i < n; i++) {
+    const p = Math.max(0, Math.min(100, wnum(hours[i], "precipProb")));
+    if (p <= 0) continue;
+    const bh = (p / 100) * plotH * 0.5;
+    g.globalAlpha = 0.25;
+    g.fillRect(xAt(i) - bw / 2, padT + plotH - bh, bw, bh);
+  }
+  g.globalAlpha = 1;
+
+  // temperature line + soft fill
+  g.beginPath();
+  for (let i = 0; i < n; i++) {
+    const x = xAt(i), y = yAt(hours[i].temp);
+    if (i === 0) g.moveTo(x, y);
+    else g.lineTo(x, y);
+  }
+  g.strokeStyle = colAccent;
+  g.lineWidth = 1.6;
+  g.stroke();
+  g.lineTo(xAt(n - 1), padT + plotH);
+  g.lineTo(xAt(0), padT + plotH);
+  g.closePath();
+  g.globalAlpha = 0.1;
+  g.fillStyle = colAccent;
+  g.fill();
+  g.globalAlpha = 1;
+  g.lineWidth = 1;
+
+  // hour labels every 3h + temperature scale
+  g.fillStyle = colMuted;
+  g.textAlign = "center";
+  g.textBaseline = "top";
+  for (let i = 0; i < n; i += 3) {
+    g.fillText(String(hours[i].time).slice(11, 16), xAt(i), H - padB + 6);
+  }
+  g.textAlign = "left";
+  g.textBaseline = "middle";
+  for (let k = 0; k <= 2; k++) {
+    const t = lo + ((hi - lo) * k) / 2;
+    g.fillText(Math.round(t) + "°", W - padR + 6, yAt(t));
+  }
+
+  w.geom = {
+    n,
+    idxAt: (px) => Math.max(0, Math.min(n - 1, Math.round((px - padL) / step - 0.5))),
+  };
+
+  // hover crosshair + legend
+  if (w.hover >= 0 && w.hover < n) {
+    const h = hours[w.hover];
+    const x = xAt(w.hover), y = yAt(h.temp);
+    g.save();
+    g.setLineDash([4, 4]);
+    g.strokeStyle = colMuted;
+    g.beginPath();
+    g.moveTo(x, padT);
+    g.lineTo(x, padT + plotH);
+    g.stroke();
+    g.restore();
+    g.fillStyle = colText;
+    g.textAlign = "left";
+    g.textBaseline = "middle";
+    g.fillText(
+      String(h.time).slice(11) + " · " + Math.round(h.temp) + "°C · precip " +
+      Math.round(wnum(h, "precipProb")) + "% · wind " + Math.round(h.wind) + " km/h " +
+      windCardinalJs(h.windDir) + " · humidity " + Math.round(wnum(h, "humidity")) + "%",
+      padL, 12
+    );
+  }
 }
 
 function buildThoughts(m, reasoning) {
@@ -1382,6 +2557,18 @@ function renderChat() {
     if (m.role === "assistant") {
       const tools = toolActivity(m);
       if (tools) art.append(tools);
+      const sw = stockWidgetFor(m);
+      if (sw) {
+        const body = art.querySelector(".msg-body");
+        if (body) art.insertBefore(sw, body);
+        else art.append(sw);
+      }
+      const ww = weatherWidgetFor(m);
+      if (ww) {
+        const body = art.querySelector(".msg-body");
+        if (body) art.insertBefore(ww, body);
+        else art.append(ww);
+      }
     }
 
     if (m.role === "user" && m.images && m.images.length) {
@@ -1400,6 +2587,8 @@ function renderChat() {
     const content = document.createElement("div");
     content.className = "content";
     content.innerHTML = renderMarkdown(view.content);
+    mountStockEmbeds(content, m);
+    mountWeatherEmbeds(content, m);
 
     if (m.role === "user") {
       // user messages: plain right-aligned text, no bubble, no label
@@ -1494,7 +2683,41 @@ function renderStreamingMsg() {
     tb.remove();
   }
 
+  // stock widget: create/move once, never redraw here (it owns its canvas)
+  let sw = art.querySelector(":scope > .stock-widget");
+  const freshWidget = stockWidgetFor(msg);
+  if (freshWidget) {
+    if (sw !== freshWidget) {
+      if (sw) sw.replaceWith(freshWidget);
+      else {
+        const body = art.querySelector(".msg-body");
+        if (body) art.insertBefore(freshWidget, body);
+        else art.append(freshWidget);
+      }
+    }
+  } else if (sw) {
+    sw.remove();
+  }
+
+  // weather widget: same lifecycle as the stock widget
+  let wwi = art.querySelector(":scope > .weather-widget");
+  const freshWeather = weatherWidgetFor(msg);
+  if (freshWeather) {
+    if (wwi !== freshWeather) {
+      if (wwi) wwi.replaceWith(freshWeather);
+      else {
+        const body = art.querySelector(".msg-body");
+        if (body) art.insertBefore(freshWeather, body);
+        else art.append(freshWeather);
+      }
+    }
+  } else if (wwi) {
+    wwi.remove();
+  }
+
   art.querySelector(".content").innerHTML = renderMarkdown(view.content);
+  mountStockEmbeds(art.querySelector(".content"), msg);
+  mountWeatherEmbeds(art.querySelector(".content"), msg);
 
   const copyBtn = art.querySelector(".copy-msg");
   if (copyBtn) copyBtn.dataset.text = view.content;
@@ -2025,7 +3248,6 @@ function autoGrow() {
   el.style.height = "auto";
   // scrollHeight excludes the border; box-sizing is border-box, add it back
   const h = el.scrollHeight + (el.offsetHeight - el.clientHeight);
-  // grow with the content; cap at 60vh so huge pastes do not swallow the chat
   // prefer visualViewport.height (updates live during pull-to-refresh)
   const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
   el.style.height = Math.min(h, Math.floor(vh * 0.6)) + "px";
@@ -2034,6 +3256,13 @@ function autoGrow() {
 function applyTheme() {
   document.documentElement.dataset.theme = settings.theme;
   $("#toggle-theme").textContent = settings.theme === "dark" ? "Light mode" : "Dark mode";
+  // charts read their colors from CSS vars at draw time; repaint on switch
+  for (const w of stockWidgets.values()) {
+    if (w.geom) w.redraw();
+  }
+  for (const w of weatherWidgets.values()) {
+    w.redraw();
+  }
 }
 
 $("#send").addEventListener("click", () => {
@@ -2426,13 +3655,6 @@ $("#chat").addEventListener("click", (e) => {
     send();
     return;
   }
-  const spbtn = e.target.closest(".msg-speak");
-  if (spbtn) {
-    const idx = Number(spbtn.dataset.idx);
-    if (speakCtl && speakCtl.idx === idx) stopSpeaking();
-    else speakAt(idx);
-    return;
-  }
   const rbtn = e.target.closest(".msg-retry");
   if (rbtn) {
     retryMessage(currentConvo(), Number(rbtn.dataset.idx));
@@ -2449,6 +3671,13 @@ $("#chat").addEventListener("click", (e) => {
       mbtn.textContent = "copied";
       setTimeout(() => { mbtn.textContent = "copy"; }, 1200);
     });
+    return;
+  }
+  const spbtn = e.target.closest(".msg-speak");
+  if (spbtn) {
+    const idx = Number(spbtn.dataset.idx);
+    if (speakCtl && speakCtl.idx === idx) stopSpeaking();
+    else speakAt(idx);
     return;
   }
   const btn = e.target.closest(".copy");
