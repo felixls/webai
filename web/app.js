@@ -123,7 +123,7 @@ function msgUid(msg) {
 function speakableText(md) {
   // fences whose widgets carry the information visually: reading them aloud
   // adds nothing but a list of tickers or place names.
-  const DROP = new Set(["stock-chart", "weather", "product", "clock", "recipe", "wiki", "media"]);
+  const DROP = new Set(["stock-chart", "weather", "product", "clock", "recipe", "wiki", "media", "chart"]);
   let s = md;
   s = s.replace(/```([^\n`]*)\n?([\s\S]*?)(?:```|$)/g, (_m, lang, body) =>
     isSvgCode(body, lang) || DROP.has((lang || "").toLowerCase()) ? "\n" : "\n" + body + "\n"
@@ -1107,6 +1107,13 @@ function codeBlock(b) {
   const mspec = mediaSpec(b);
   if (mspec) {
     return '<div class="media-embed" data-query="' + esc(mspec.query) + '"></div>';
+  }
+  if ((b.lang || "").toLowerCase() === "chart") {
+    // a chart fence renders the canvas chart widget; unparseable JSON keeps
+    // the plain code view below
+    if (chartSpec(b)) {
+      return '<div class="chart-embed" data-code="' + esc(b.code) + '"></div>';
+    }
   }
   const svg = isSvgCode(b.code, b.lang);
   const open = svg && !closedPreviews.has(b.code);
@@ -3403,6 +3410,7 @@ function mountBatchEmbeds(root, m) {
   mountRecipeEmbeds(root, m);
   mountWikiEmbeds(root, m);
   mountMediaEmbeds(root, m);
+  mountChartEmbeds(root, m);
 }
 
 // --- world clock -----------------------------------------------------------
@@ -3981,6 +3989,649 @@ function renderMediaBody(w) {
     list.appendChild(a);
   }
   w.body.appendChild(list);
+}
+
+// ------------------------------------------------------- generic charts
+
+// ```chart fences carry a JSON spec and render as a canvas chart widget:
+// line/bar over categories or time (1-3 series), scatter, pie, sunburst,
+// sankey and heatmap. codeBlock only emits the embed when the spec parses,
+// so malformed JSON degrades to the plain code view.
+const chartWidgets = new Map(); // message uid + ":chart:" + fence index -> widget
+const CHART_TYPES = ["line", "bar", "scatter", "pie", "sunburst", "sankey", "heatmap"];
+const CHART_TITLES = {
+  line: "Line chart", bar: "Bar chart", scatter: "Scatter plot",
+  pie: "Pie chart", sunburst: "Sunburst", sankey: "Sankey diagram", heatmap: "Heatmap",
+};
+const CHART_ICONS = { line: "\u{1F4C8}", bar: "\u{1F4CA}", scatter: "\u{1F50E}", pie: "\u{1F967}", sunburst: "\u2600\uFE0F", sankey: "\u{1F30A}", heatmap: "\u{1F525}" };
+
+// Parses a ```chart fence: the whole body must be a JSON spec with a known
+// type; anything else falls back to the code view.
+function chartSpec(b) {
+  if ((b.lang || "").toLowerCase() !== "chart") return null;
+  let spec = null;
+  try { spec = JSON.parse(b.code || ""); } catch (err) { return null; }
+  if (!spec || typeof spec !== "object" || CHART_TYPES.indexOf(spec.type) < 0) return null;
+  return spec;
+}
+
+// Series palette from the syntax-highlight vars so charts match the theme.
+function chartColor(i) {
+  const names = ["--accent", "--hl-string", "--hl-func", "--hl-type", "--hl-number", "--hl-attr"];
+  return cssVar(names[i % names.length]) || "#8ab4f8";
+}
+
+// Series/slice display name: models use name, label, title or category
+// depending on mood; fall back to a positional label.
+function chartName(o, i, word) {
+  if (o && typeof o === "object") {
+    for (const k of ["name", "label", "title", "category"]) {
+      if (typeof o[k] === "string" && o[k]) return o[k];
+    }
+  }
+  return (word || "series") + " " + (i + 1);
+}
+
+// Compact number labels: 1.2B / 34M / 513k / 95.28 / 0.42
+function chartNum(v) {
+  const a = Math.abs(v);
+  if (a >= 1e9) return (v / 1e9).toFixed(a >= 1e10 ? 0 : 1) + "B";
+  if (a >= 1e6) return (v / 1e6).toFixed(a >= 1e7 ? 0 : 1) + "M";
+  if (a >= 1e4) return Math.round(v / 1e3) + "k";
+  if (a >= 100) return String(Math.round(v));
+  if (a >= 1) return String(Math.round(v * 100) / 100);
+  return String(Math.round(v * 1000) / 1000);
+}
+
+function createChartWidget(spec) {
+  const el = document.createElement("div");
+  el.className = "chart-widget";
+  const head = document.createElement("div");
+  head.className = "chart-head";
+  const icon = document.createElement("span");
+  icon.className = "chart-icon";
+  icon.textContent = CHART_ICONS[spec.type] || "\u{1F4C8}";
+  const title = document.createElement("span");
+  title.className = "chart-title";
+  title.textContent = spec.title || CHART_TITLES[spec.type] || "Chart";
+  const hoverEl = document.createElement("span");
+  hoverEl.className = "chart-hover";
+  head.append(icon, title, hoverEl);
+  el.appendChild(head);
+  // one legend row whenever more than one series/slice is named
+  const names = [];
+  if (Array.isArray(spec.series)) spec.series.forEach((s, i) => names.push(chartName(s, i)));
+  if (Array.isArray(spec.slices)) spec.slices.forEach((s, i) => names.push(chartName(s, i, "slice")));
+  if (names.length > 1) {
+    const lg = document.createElement("div");
+    lg.className = "chart-legend";
+    names.forEach((nm, i) => {
+      const it = document.createElement("span");
+      it.className = "chart-legend-item";
+      const dot = document.createElement("i");
+      dot.style.background = chartColor(i);
+      it.append(dot, document.createTextNode(nm));
+      lg.appendChild(it);
+    });
+    el.appendChild(lg);
+  }
+  const body = document.createElement("div");
+  body.className = "chart-body";
+  const wrap = document.createElement("div");
+  wrap.className = "chart-canvas-wrap";
+  const cv = document.createElement("canvas");
+  cv.className = "chart-canvas";
+  wrap.appendChild(cv);
+  body.appendChild(wrap);
+  el.appendChild(body);
+  const w = { spec, el, canvas: cv, wrap, hoverEl, hover: null, geom: null, raf: 0 };
+  w.redraw = () => drawChart(w);
+  cv.addEventListener("pointermove", (e) => {
+    w.hover = { x: e.offsetX, y: e.offsetY };
+    w.redraw();
+  });
+  cv.addEventListener("pointerleave", () => {
+    w.hover = null;
+    w.redraw();
+  });
+  const ro = new ResizeObserver(() => {
+    if (w.raf) cancelAnimationFrame(w.raf);
+    w.raf = requestAnimationFrame(() => w.redraw());
+  });
+  ro.observe(wrap);
+  requestAnimationFrame(() => w.redraw());
+  return w;
+}
+
+function mountChartEmbeds(root, m) {
+  if (!root) return;
+  const embeds = root.querySelectorAll(".chart-embed");
+  for (let i = 0; i < embeds.length; i++) {
+    const embed = embeds[i];
+    const spec = chartSpec({ lang: "chart", code: embed.dataset.code || "" });
+    if (!spec) continue;
+    const key = msgUid(m) + ":chart:" + i;
+    let w = chartWidgets.get(key);
+    if (!w) {
+      w = createChartWidget(spec);
+      chartWidgets.set(key, w);
+    }
+    embed.replaceWith(w.el);
+  }
+}
+
+// --- chart drawing ---------------------------------------------------------
+
+function chartEmpty(env, w) {
+  const { g, W, H } = env;
+  g.fillStyle = env.colMuted;
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.fillText("no data", W / 2, H / 2);
+  g.textAlign = "left";
+  g.textBaseline = "alphabetic";
+}
+
+function drawChart(w) {
+  const spec = w.spec;
+  const cv = w.canvas, wrap = w.wrap;
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(280, wrap.clientWidth || 280), H = 320;
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(H * dpr);
+  cv.style.width = W + "px";
+  cv.style.height = H + "px";
+  const g = cv.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  g.font = "11px system-ui, sans-serif";
+  w.geom = null;
+  w.hoverEl.textContent = "";
+  const env = {
+    g, W, H, spec,
+    colText: cssVar("--text") || "#e6e6e6",
+    colMuted: cssVar("--text-muted") || "#9aa0a6",
+    colHair: cssVar("--hairline") || "#333842",
+    colSurface: cssVar("--surface") || "#14161c",
+    colAccent: cssVar("--accent") || "#8ab4f8",
+    colDown: cssVar("--danger") || "#e66",
+  };
+  switch (spec.type) {
+    case "line": case "bar": drawChartXY(env, w, false); break;
+    case "scatter": drawChartXY(env, w, true); break;
+    case "pie": drawChartPie(env, w); break;
+    case "sunburst": drawChartSunburst(env, w); break;
+    case "sankey": drawChartSankey(env, w); break;
+    case "heatmap": drawChartHeatmap(env, w); break;
+  }
+}
+
+// line/bar/scatter share one axis engine; `scatter` switches to numeric x.
+function drawChartXY(env, w, scatter) {
+  const { g, W, H, spec } = env;
+  const series = (Array.isArray(spec.series) ? spec.series : []).filter((s) => s);
+  const padL = 48, padR = 12, padT = 12, padB = 26;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  env.padL = padL; env.padT = padT;
+  let xLabels = [], vals = [], pts = [];
+  let xMin = 0, xMax = 1, yMin = 0, yMax = 1;
+  if (scatter) {
+    series.forEach((s, si) => {
+      // accept points as [x, y] pairs, {x, y} objects or parallel x/y arrays
+      const raw = Array.isArray(s.points) ? s.points
+        : Array.isArray(s.x) && Array.isArray(s.y) ? s.x.map((xv, i) => [xv, s.y[i]])
+          : [];
+      for (const p of raw) {
+        let x = null, y = null;
+        if (Array.isArray(p)) { x = p[0]; y = p[1]; }
+        else if (p && typeof p === "object") { x = p.x; y = p.y; }
+        x = Number(x); y = Number(y);
+        if (isFinite(x) && isFinite(y)) {
+          pts.push({ si, x, y, name: chartName(s, si) });
+        }
+      }
+    });
+    if (!pts.length) { chartEmpty(env, w); return; }
+    xMin = Math.min.apply(null, pts.map((p) => p.x));
+    xMax = Math.max.apply(null, pts.map((p) => p.x));
+    yMin = Math.min.apply(null, pts.map((p) => p.y));
+    yMax = Math.max.apply(null, pts.map((p) => p.y));
+    if (xMax === xMin) xMax = xMin + 1;
+    if (yMax === yMin) yMax = yMin + 1;
+    const xPad = (xMax - xMin) * 0.06, yPad = (yMax - yMin) * 0.08;
+    xMin -= xPad; xMax += xPad; yMin -= yPad; yMax += yPad;
+  } else {
+    xLabels = (Array.isArray(spec.x) ? spec.x : []).map(String);
+    const n = xLabels.length;
+    if (!n || !series.length) { chartEmpty(env, w); return; }
+    for (const s of series) {
+      const data = Array.isArray(s.data) ? s.data
+        : Array.isArray(s.values) ? s.values
+          : Array.isArray(s.y) ? s.y : [];
+      data.forEach((v, xi) => {
+        if (xi < n && typeof v === "number" && isFinite(v)) vals.push(v);
+      });
+    }
+    if (!vals.length) { chartEmpty(env, w); return; }
+    yMin = Math.min(0, Math.min.apply(null, vals));
+    yMax = Math.max.apply(null, vals);
+    if (yMax === yMin) yMax = yMin + 1;
+  }
+  const n = scatter ? 0 : xLabels.length;
+  const yStep = stockNiceStep(yMax - yMin, 5);
+  const yAt = (v) => padT + plotH - ((v - yMin) / (yMax - yMin)) * plotH;
+  const xAtNum = (v) => padL + ((v - xMin) / (xMax - xMin)) * plotW;
+  const xAtCat = (i) => padL + ((i + 0.5) / n) * plotW;
+  // gridlines + y labels
+  g.strokeStyle = env.colHair;
+  g.fillStyle = env.colMuted;
+  g.textAlign = "right";
+  g.textBaseline = "middle";
+  g.lineWidth = 1;
+  for (let v = Math.ceil(yMin / yStep) * yStep; v <= yMax + 1e-9; v += yStep) {
+    const y = yAt(v);
+    g.beginPath();
+    g.moveTo(padL, y);
+    g.lineTo(W - padR, y);
+    g.stroke();
+    g.fillText(chartNum(v), padL - 6, y);
+  }
+  // x labels
+  g.textAlign = "center";
+  g.textBaseline = "top";
+  if (scatter) {
+    const xStep = stockNiceStep(xMax - xMin, 6);
+    for (let v = Math.ceil(xMin / xStep) * xStep; v <= xMax + 1e-9; v += xStep) {
+      g.fillText(chartNum(v), xAtNum(v), H - padB + 6);
+    }
+  } else {
+    const every = Math.max(1, Math.ceil(n / 6));
+    for (let i = 0; i < n; i += every) {
+      g.fillText(xLabels[i], xAtCat(i), H - padB + 6);
+    }
+  }
+  if (spec.xLabel) {
+    g.fillText(spec.xLabel, padL + plotW / 2, H - 12);
+  }
+  // hover state
+  let hoverText = "";
+  let hoverIdx = -1;
+  let hoverPt = null;
+  if (w.hover) {
+    if (scatter) {
+      let best = 12;
+      pts.forEach((p, pi) => {
+        const dx = xAtNum(p.x) - w.hover.x, dy = yAt(p.y) - w.hover.y;
+        const d = Math.sqrt(dx * dx + dy * dy);
+        if (d < best) { best = d; hoverPt = { p, pi }; }
+      });
+      if (hoverPt) hoverText = hoverPt.p.name + "  (" + chartNum(hoverPt.p.x) + ", " + chartNum(hoverPt.p.y) + ")";
+    } else {
+      hoverIdx = Math.max(0, Math.min(n - 1, Math.floor((w.hover.x - padL) / (plotW / n))));
+      const parts = [xLabels[hoverIdx]];
+      series.forEach((s, si) => {
+        const arr = Array.isArray(s.data) ? s.data
+          : Array.isArray(s.values) ? s.values
+            : Array.isArray(s.y) ? s.y : [];
+        const v = arr[hoverIdx];
+        if (typeof v === "number") parts.push(chartName(s, si) + " " + chartNum(v));
+      });
+      hoverText = parts.join("  \u00b7  ");
+    }
+  }
+  // series
+  w.geom = { padL, plotW, n, scatter };
+  if (scatter) {
+    pts.forEach((p) => {
+      g.fillStyle = chartColor(p.si);
+      g.globalAlpha = hoverPt && hoverPt.p === p ? 1 : 0.8;
+      g.beginPath();
+      g.arc(xAtNum(p.x), yAt(p.y), hoverPt && hoverPt.p === p ? 5 : 3.5, 0, Math.PI * 2);
+      g.fill();
+    });
+    g.globalAlpha = 1;
+  } else if (spec.type === "bar") {
+    const gw = plotW / n;
+    const bw = (gw * 0.72) / series.length;
+    const y0 = yAt(Math.max(yMin, Math.min(yMax, 0)));
+    series.forEach((s, si) => {
+      g.fillStyle = chartColor(si);
+      g.globalAlpha = 0.88;
+      (s.data || []).forEach((v, xi) => {
+        if (xi >= n || typeof v !== "number" || !isFinite(v)) return;
+        const x = padL + xi * gw + gw * 0.14 + si * bw;
+        const y = yAt(v);
+        g.fillRect(x, Math.min(y, y0), bw - Math.min(2, bw * 0.15), Math.max(1, Math.abs(y0 - y)));
+      });
+    });
+    g.globalAlpha = 1;
+    if (hoverIdx >= 0) {
+      g.strokeStyle = env.colMuted;
+      g.setLineDash([4, 4]);
+      g.beginPath();
+      g.moveTo(xAtCat(hoverIdx), padT);
+      g.lineTo(xAtCat(hoverIdx), padT + plotH);
+      g.stroke();
+      g.setLineDash([]);
+    }
+  } else {
+    series.forEach((s, si) => {
+      g.strokeStyle = chartColor(si);
+      g.lineWidth = 2;
+      g.beginPath();
+      let pen = false;
+      (s.data || []).forEach((v, xi) => {
+        if (xi >= n || typeof v !== "number" || !isFinite(v)) { pen = false; return; }
+        const x = xAtCat(xi), y = yAt(v);
+        if (pen) g.lineTo(x, y);
+        else { g.moveTo(x, y); pen = true; }
+      });
+      g.stroke();
+      g.lineWidth = 1;
+    });
+    if (hoverIdx >= 0) {
+      g.strokeStyle = env.colMuted;
+      g.setLineDash([4, 4]);
+      g.beginPath();
+      g.moveTo(xAtCat(hoverIdx), padT);
+      g.lineTo(xAtCat(hoverIdx), padT + plotH);
+      g.stroke();
+      g.setLineDash([]);
+      series.forEach((s, si) => {
+        const v = (s.data || [])[hoverIdx];
+        if (typeof v !== "number") return;
+        g.fillStyle = chartColor(si);
+        g.beginPath();
+        g.arc(xAtCat(hoverIdx), yAt(v), 3.5, 0, Math.PI * 2);
+        g.fill();
+      });
+    }
+  }
+  // readout line, like the stock chart's OHLC legend
+  if (hoverText) {
+    g.fillStyle = env.colText;
+    g.textAlign = "left";
+    g.textBaseline = "middle";
+    g.fillText(hoverText, padL, padT + 2);
+  }
+}
+
+function drawChartPie(env, w) {
+  const { g, W, H, spec } = env;
+  env.padL = 8; env.padT = 8;
+  const slices = (Array.isArray(spec.slices) ? spec.slices : [])
+    .filter((s) => s && isFinite(s.value) && s.value > 0);
+  if (!slices.length) { chartEmpty(env, w); return; }
+  const total = slices.reduce((a, s) => a + s.value, 0);
+  const cx = W / 2, cy = H / 2;
+  const rO = Math.min(W, H) / 2 - 14, rI = rO * 0.55;
+  let a0 = -Math.PI / 2;
+  let hoverIdx = -1;
+  if (w.hover) {
+    const dx = w.hover.x - cx, dy = w.hover.y - cy;
+    const r = Math.sqrt(dx * dx + dy * dy);
+    if (r >= rI - 4 && r <= rO + 8) {
+      let a = Math.atan2(dy, dx);
+      if (a < -Math.PI / 2) a += Math.PI * 2;
+      let acc = -Math.PI / 2;
+      slices.forEach((s, i) => {
+        const span = (s.value / total) * Math.PI * 2;
+        if (hoverIdx < 0 && a >= acc && a < acc + span) hoverIdx = i;
+        acc += span;
+      });
+    }
+  }
+  slices.forEach((s, i) => {
+    const span = (s.value / total) * Math.PI * 2;
+    const grow = i === hoverIdx ? 6 : 0;
+    g.fillStyle = chartColor(i);
+    g.globalAlpha = i === hoverIdx ? 1 : 0.9;
+    g.beginPath();
+    g.arc(cx, cy, rO + grow, a0, a0 + span);
+    g.arc(cx, cy, rI, a0 + span, a0, true);
+    g.closePath();
+    g.fill();
+    if (span > 0.22) {
+      const mid = a0 + span / 2, rm = (rI + rO) / 2;
+      g.fillStyle = env.colSurface;
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText(Math.round((s.value / total) * 100) + "%", cx + rm * Math.cos(mid), cy + rm * Math.sin(mid));
+    }
+    a0 += span;
+  });
+  g.globalAlpha = 1;
+  if (hoverIdx >= 0) {
+    const s = slices[hoverIdx];
+    w.hoverEl.textContent = chartName(s, hoverIdx, "slice") + "  \u00b7  " + chartNum(s.value) + " (" + Math.round((s.value / total) * 100) + "%)";
+  }
+  w.geom = { kind: "pie" };
+}
+
+function drawChartSunburst(env, w) {
+  const { g, W, H, spec } = env;
+  env.padL = 8; env.padT = 8;
+  const root = spec.tree;
+  if (!root || !Array.isArray(root.children) || !root.children.length) { chartEmpty(env, w); return; }
+  // flatten into angular segments; leaf weight = own value or subtree sum
+  const segs = [];
+  const walk = (node, depth, a0, parentPath) => {
+    const kids = node.children || [];
+    let span = 0;
+    const weights = kids.map((k) => {
+      const leaf = !Array.isArray(k.children) || !k.children.length;
+      const v = leaf ? (isFinite(k.value) ? k.value : 0) : subtree(k);
+      span += v;
+      return v;
+    });
+    let a = a0;
+    kids.forEach((k, i) => {
+      const s0 = a, s1 = a + (span ? (weights[i] / span) : 0) * Math.PI * 2;
+      a = s1;
+      const path = parentPath ? parentPath + " / " + (k.name || "?") : (k.name || "?");
+      segs.push({ a0: s0, a1: s1, depth, name: k.name || "?", value: weights[i], path, top: parentPath ? -1 : i });
+      if (depth < 2 && Array.isArray(k.children) && k.children.length) walk(k, depth + 1, s0, path);
+    });
+    return span;
+  };
+  function subtree(node) {
+    if (!Array.isArray(node.children) || !node.children.length) return isFinite(node.value) ? node.value : 0;
+    return node.children.reduce((a2, k) => a2 + subtree(k), 0);
+  }
+  walk(root, 0, -Math.PI / 2, "");
+  const depths = segs.reduce((a, s) => Math.max(a, s.depth), 0) + 1;
+  const cx = W / 2, cy = H / 2;
+  const rMax = Math.min(W, H) / 2 - 12;
+  const ring = (rMax - 26) / depths;
+  // color per top-level branch; nested rings fade
+  let hoverSeg = null;
+  if (w.hover) {
+    const dx = w.hover.x - cx, dy = w.hover.y - cy;
+    const r = Math.sqrt(dx * dx + dy * dy);
+    let a = Math.atan2(dy, dx);
+    if (a < -Math.PI / 2) a += Math.PI * 2;
+    for (const s of segs) {
+      const r0 = 26 + s.depth * ring, r1 = r0 + ring - 2;
+      if (r >= r0 && r <= r1 && a >= s.a0 && a < s.a1) { hoverSeg = s; break; }
+    }
+  }
+  segs.forEach((s) => {
+    const r0 = 26 + s.depth * ring, r1 = r0 + ring - 2;
+    let top = s.top;
+    if (top < 0) {
+      // inherit the top-level branch by walking the path prefix
+      const p = s.path.split(" / ")[0];
+      let i = 0;
+      for (const k of root.children) { if ((k.name || "?") === p) break; i++; }
+      top = i;
+    }
+    g.fillStyle = chartColor(top);
+    g.globalAlpha = s === hoverSeg ? 1 : Math.max(0.35, 0.85 - s.depth * 0.25);
+    g.beginPath();
+    g.arc(cx, cy, r1, s.a0, s.a1);
+    g.arc(cx, cy, r0, s.a1, s.a0, true);
+    g.closePath();
+    g.fill();
+  });
+  g.globalAlpha = 1;
+  if (hoverSeg) w.hoverEl.textContent = hoverSeg.path + "  \u00b7  " + chartNum(hoverSeg.value);
+  w.geom = { kind: "sunburst" };
+}
+
+function drawChartSankey(env, w) {
+  const { g, W, H, spec } = env;
+  env.padL = 8; env.padT = 10;
+  const names = (Array.isArray(spec.nodes) ? spec.nodes : []).map(String);
+  const links = (Array.isArray(spec.links) ? spec.links : []).filter((l) => l && isFinite(l.value) && l.value > 0);
+  if (!names.length || !links.length) { chartEmpty(env, w); return; }
+  const idx = new Map(names.map((nm, i) => [nm, i]));
+  const ls = links.map((l) => ({
+    s: typeof l.source === "number" ? l.source : idx.get(String(l.source)),
+    t: typeof l.target === "number" ? l.target : idx.get(String(l.target)),
+    v: l.value,
+  })).filter((l) => l.s != null && l.t != null && l.s !== l.t);
+  if (!ls.length) { chartEmpty(env, w); return; }
+  // depth = longest path from sources
+  const depth = new Array(names.length).fill(0);
+  for (let pass = 0; pass < names.length; pass++) {
+    let changed = false;
+    ls.forEach((l) => {
+      if (depth[l.t] < depth[l.s] + 1) { depth[l.t] = depth[l.s] + 1; changed = true; }
+    });
+    if (!changed) break;
+  }
+  const maxDepth = Math.max.apply(null, depth);
+  const sums = names.map((_, i) => {
+    let inV = 0, outV = 0;
+    ls.forEach((l) => { if (l.t === i) inV += l.v; if (l.s === i) outV += l.v; });
+    return Math.max(inV, outV, 0.0001);
+  });
+  const nodeH = sums;
+  const scale = (H - 60) / Math.max.apply(null, sums);
+  const xs = (d) => 10 + (d * (W - 90)) / Math.max(1, maxDepth);
+  // stack nodes per column
+  const pos = new Array(names.length);
+  for (let d = 0; d <= maxDepth; d++) {
+    const items = names.map((_, i) => i).filter((i) => depth[i] === d);
+    let y = 20;
+    items.forEach((i) => {
+      const h = Math.max(4, nodeH[i] * scale);
+      pos[i] = { x: xs(d), y, h };
+      y += h + 14;
+    });
+  }
+  // ribbons
+  const outOff = new Array(names.length).fill(0);
+  const inOff = new Array(names.length).fill(0);
+  const ribbons = ls.map((l) => {
+    const ps = pos[l.s], pt = pos[l.t];
+    const hs = ps.h * (l.v / sums[l.s]), ht = pt.h * (l.v / sums[l.t]);
+    const y0 = ps.y + outOff[l.s], y1 = pt.y + inOff[l.t];
+    outOff[l.s] += hs; inOff[l.t] += ht;
+    return { l, x0: ps.x + 10, x1: pt.x, y0, y1, hs, ht };
+  });
+  let hoverR = null;
+  if (w.hover) {
+    ribbons.forEach((r) => {
+      const midX = (r.x0 + r.x1) / 2;
+      for (let t = 0; t <= 1; t += 0.05) {
+        const x = r.x0 + (r.x1 - r.x0) * t;
+        const y = r.y0 + (r.y1 - r.y0) * (t * t * (3 - 2 * t));
+        const dx = w.hover.x - x, dy = w.hover.y - y;
+        if (dx * dx + dy * dy < 49) { hoverR = r; break; }
+      }
+    });
+  }
+  ribbons.forEach((r) => {
+    g.fillStyle = chartColor(Math.min(depth[r.l.s], 5));
+    g.globalAlpha = r === hoverR ? 0.65 : 0.32;
+    const midX = (r.x0 + r.x1) / 2;
+    g.beginPath();
+    g.moveTo(r.x0, r.y0);
+    g.bezierCurveTo(midX, r.y0, midX, r.y1, r.x1, r.y1);
+    g.lineTo(r.x1, r.y1 + r.ht);
+    g.bezierCurveTo(midX, r.y1 + r.ht, midX, r.y0 + r.hs, r.x0, r.y0 + r.hs);
+    g.closePath();
+    g.fill();
+  });
+  g.globalAlpha = 1;
+  // nodes + labels
+  names.forEach((nm, i) => {
+    const p = pos[i];
+    g.fillStyle = env.colText;
+    g.fillRect(p.x, p.y, 10, p.h);
+    g.fillStyle = env.colMuted;
+    g.textBaseline = "middle";
+    if (depth[i] === maxDepth) {
+      g.textAlign = "right";
+      g.fillText(nm, p.x - 4, p.y + p.h / 2);
+    } else {
+      g.textAlign = "left";
+      g.fillText(nm, p.x + 14, p.y + p.h / 2);
+    }
+  });
+  if (hoverR) w.hoverEl.textContent = names[hoverR.l.s] + "  \u2192  " + names[hoverR.l.t] + "  \u00b7  " + chartNum(hoverR.l.v);
+  w.geom = { kind: "sankey" };
+}
+
+function drawChartHeatmap(env, w) {
+  const { g, W, H, spec } = env;
+  const rows = (Array.isArray(spec.rows) ? spec.rows : []).map(String);
+  const cols = (Array.isArray(spec.cols) ? spec.cols : []).map(String);
+  const m = Array.isArray(spec.matrix) ? spec.matrix : [];
+  env.padL = 8; env.padT = 8;
+  if (!rows.length || !cols.length || !m.length) { chartEmpty(env, w); return; }
+  let maxAbs = 0;
+  m.forEach((r) => (r || []).forEach((v) => { if (isFinite(v)) maxAbs = Math.max(maxAbs, Math.abs(v)); }));
+  if (maxAbs <= 0) { chartEmpty(env, w); return; }
+  g.font = "10px system-ui, sans-serif";
+  const labW = Math.min(110, rows.reduce((a, r) => Math.max(a, g.measureText(r).width), 0) + 12);
+  const labH = 20;
+  const padL = labW, padT = 8, padB = labH;
+  const cw = (W - padL - 8) / cols.length;
+  const ch = (H - padT - padB) / rows.length;
+  let hoverCell = null;
+  for (let r = 0; r < rows.length; r++) {
+    for (let c = 0; c < cols.length; c++) {
+      const x = padL + c * cw, y = padT + r * ch;
+      if (w.hover && w.hover.x >= x && w.hover.x < x + cw && w.hover.y >= y && w.hover.y < y + ch) hoverCell = { r, c };
+    }
+  }
+  for (let r = 0; r < rows.length; r++) {
+    g.fillStyle = env.colMuted;
+    g.textAlign = "right";
+    g.textBaseline = "middle";
+    g.fillText(rows[r], padL - 6, padT + r * ch + ch / 2);
+    for (let c = 0; c < cols.length; c++) {
+      const v = (m[r] || [])[c];
+      const x = padL + c * cw, y = padT + r * ch;
+      const t = isFinite(v) ? Math.abs(v) / maxAbs : 0;
+      g.fillStyle = v < 0 ? env.colDown : env.colAccent;
+      g.globalAlpha = 0.12 + 0.78 * t;
+      g.fillRect(x + 1, y + 1, cw - 2, ch - 2);
+      g.globalAlpha = 1;
+      if (hoverCell && hoverCell.r === r && hoverCell.c === c) {
+        g.strokeStyle = env.colText;
+        g.strokeRect(x + 1, y + 1, cw - 2, ch - 2);
+      }
+      if (cw > 34 && ch > 16 && isFinite(v)) {
+        g.fillStyle = env.colText;
+        g.textAlign = "center";
+        g.fillText(chartNum(v), x + cw / 2, y + ch / 2);
+      }
+    }
+  }
+  g.fillStyle = env.colMuted;
+  g.textAlign = "center";
+  g.textBaseline = "top";
+  for (let c = 0; c < cols.length; c++) {
+    g.fillText(cols[c], padL + c * cw + cw / 2, H - padB + 4);
+  }
+  if (hoverCell) {
+    const v = (m[hoverCell.r] || [])[hoverCell.c];
+    w.hoverEl.textContent = rows[hoverCell.r] + " / " + cols[hoverCell.c] + "  \u00b7  " + (isFinite(v) ? chartNum(v) : "\u2014");
+  }
+  w.geom = { kind: "heatmap" };
 }
 
 function buildThoughts(m, reasoning) {
@@ -4799,6 +5450,9 @@ function applyTheme() {
   }
   for (const w of weatherWidgets.values()) {
     w.redraw();
+  }
+  for (const w of chartWidgets.values()) {
+    if (w.geom) w.redraw();
   }
   // mermaid reads the theme vars at render time; re-render every diagram
   mermaidStamp++;
