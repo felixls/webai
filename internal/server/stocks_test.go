@@ -65,7 +65,8 @@ func TestStockHandler(t *testing.T) {
 		t.Fatalf("missing ticker: got %d, want 400", w.Code)
 	}
 
-	// 1d maps to 5m candles; "1w" is normalized to 1wk with 1d candles
+	// 1d maps to 5m candles; "1w" normalizes to 1wk, the W timeframe: a year
+	// of weekly candles
 	rr = httptest.NewRequest("GET", "/api/stock?ticker=msft&range=1d", nil)
 	w = httptest.NewRecorder()
 	mux.ServeHTTP(w, rr)
@@ -101,8 +102,8 @@ func TestStockHandler(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("stock 1w: got %d, want 200", w.Code)
 	}
-	if !strings.Contains(strings.Join(paths, "\n"), "range=1wk&interval=1d") {
-		t.Errorf("1w should normalize to 1wk with 1d candles, got %v", paths)
+	if !strings.Contains(strings.Join(paths, "\n"), "range=1y&interval=1wk") {
+		t.Errorf("1w should normalize to the W timeframe (1y of weekly candles), got %v", paths)
 	}
 }
 

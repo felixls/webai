@@ -1378,7 +1378,7 @@ function toolActivity(m) {
 // line/candlesticks and measure moves without going back through the model.
 
 const STOCK_RANGES = [
-  ["1d", "1D"], ["5d", "5D"], ["1wk", "1W"], ["1mo", "1M"],
+  ["1d", "1D"], ["5d", "5D"], ["1wk", "W"], ["1mo", "M"],
   ["ytd", "YTD"], ["1y", "1Y"], ["5y", "5Y"], ["max", "MAX"],
 ];
 
@@ -1479,7 +1479,13 @@ function createStockWidget(ticker, defRange, msg, kind) {
   const valid = (r) => STOCK_RANGES.some(([v]) => v === r);
   const view = {
     range: saved && valid(saved.range) ? saved.range : valid(defRange) ? defRange : "1mo",
-    type: saved && saved.type === "candle" ? "candle" : "line",
+    // candlesticks are the default; an explicit earlier toggle (saved as
+    // "line") still wins over the default.
+    type: saved && (saved.type === "candle" || saved.type === "line") ? saved.type : "candle",
+    ind: Object.assign(
+      { sma: true, rsi: true, macd: true, vol: true },
+      saved && saved.ind && typeof saved.ind === "object" ? saved.ind : {}
+    ),
   };
 
   const w = {
@@ -1543,6 +1549,22 @@ function createStockWidget(ticker, defRange, msg, kind) {
     stockSaveView(w);
     w.redraw();
   });
+  const indBar = document.createElement("div");
+  indBar.className = "stock-ind";
+  for (const [key, label] of [["sma", "SMA"], ["rsi", "RSI"], ["macd", "MACD"], ["vol", "VOL"]]) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "stock-type stock-ind-btn" + (w.view.ind[key] ? " active" : "");
+    b.title = "Toggle " + label;
+    b.textContent = label;
+    b.addEventListener("click", () => {
+      w.view.ind[key] = !w.view.ind[key];
+      b.classList.toggle("active", w.view.ind[key]);
+      stockSaveView(w);
+      w.redraw();
+    });
+    indBar.appendChild(b);
+  }
   const expandBtn = document.createElement("button");
   expandBtn.type = "button";
   expandBtn.className = "stock-type stock-expand";
@@ -1559,7 +1581,7 @@ function createStockWidget(ticker, defRange, msg, kind) {
   const hint = document.createElement("span");
   hint.className = "stock-hint";
   hint.textContent = "drag to measure";
-  bar.append(ranges, typeBtn, expandBtn, hint);
+  bar.append(ranges, typeBtn, indBar, expandBtn, hint);
 
   // chart canvas
   const wrap = document.createElement("div");
@@ -1621,7 +1643,9 @@ function createStockWidget(ticker, defRange, msg, kind) {
 
   canvas.addEventListener("pointerdown", (e) => {
     if (!w.geom) return;
-    canvas.setPointerCapture(e.pointerId);
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch (_) { /* synthetic or already-released pointer */ }
     pointers.set(e.pointerId, e.offsetX);
     if (pointers.size === 2) {
       // second finger down: pinch zoom wins over measuring
@@ -1710,7 +1734,7 @@ function createStockWidget(ticker, defRange, msg, kind) {
 function stockSaveView(w) {
   if (w.msg) {
     w.msg.stockViews = w.msg.stockViews || {};
-    w.msg.stockViews[w.ticker] = { range: w.view.range, type: w.view.type };
+    w.msg.stockViews[w.ticker] = { range: w.view.range, type: w.view.type, ind: Object.assign({}, w.view.ind) };
     persist();
   }
 }
@@ -1798,6 +1822,104 @@ function stockNiceStep(span, target) {
   return mag * 10;
 }
 
+// ---- indicator math (client-side, from OHLCV candles) ----
+
+// rgba() version of a CSS color for canvas gradient stops (oklch included).
+function fadeColor(color, alpha) {
+  const c = color.indexOf("oklch") === 0 ? oklchToHex(color) : color;
+  const m = /^#([0-9a-f]{6,8})$/i.exec(c);
+  if (m) {
+    const v = parseInt(m[1].slice(0, 6), 16);
+    return "rgba(" + ((v >> 16) & 255) + "," + ((v >> 8) & 255) + "," + (v & 255) + "," + alpha + ")";
+  }
+  const r = /^rgba?\(([^)]+)\)$/.exec(c);
+  if (r) {
+    const p = r[1].split(",").map((x) => x.trim());
+    return "rgba(" + p[0] + "," + p[1] + "," + p[2] + "," + alpha + ")";
+  }
+  return c;
+}
+
+// simple moving average; null until `period` samples exist.
+function smaSeries(closes, period) {
+  const out = new Array(closes.length).fill(null);
+  let sum = 0;
+  for (let i = 0; i < closes.length; i++) {
+    sum += closes[i];
+    if (i >= period) sum -= closes[i - period];
+    if (i >= period - 1) out[i] = sum / period;
+  }
+  return out;
+}
+
+// exponential moving average, seeded with the SMA of the first `period`
+// closes (the classic MACD seed); null before the seed exists.
+function emaSeries(closes, period) {
+  const out = new Array(closes.length).fill(null);
+  const k = 2 / (period + 1);
+  let prev = null;
+  let seed = 0;
+  for (let i = 0; i < closes.length; i++) {
+    if (prev === null) {
+      seed += closes[i];
+      if (i === period - 1) {
+        prev = seed / period;
+        out[i] = prev;
+      }
+      continue;
+    }
+    prev = closes[i] * k + prev * (1 - k);
+    out[i] = prev;
+  }
+  return out;
+}
+
+// MACD line, its signal line and (derived by the caller) the histogram.
+function macdSeries(closes) {
+  const fast = emaSeries(closes, 12);
+  const slow = emaSeries(closes, 26);
+  const macd = closes.map((_, i) => (fast[i] !== null && slow[i] !== null ? fast[i] - slow[i] : null));
+  const idx = [];
+  const vals = [];
+  macd.forEach((v, i) => {
+    if (v !== null) {
+      idx.push(i);
+      vals.push(v);
+    }
+  });
+  const e = emaSeries(vals, 9);
+  const signal = new Array(closes.length).fill(null);
+  idx.forEach((i, j) => {
+    signal[i] = e[j];
+  });
+  return { macd, signal };
+}
+
+// Wilder-smoothed RSI; null for the first `period` samples.
+function rsiSeries(closes, period) {
+  const out = new Array(closes.length).fill(null);
+  let ag = 0, al = 0;
+  for (let i = 1; i < closes.length; i++) {
+    const d = closes[i] - closes[i - 1];
+    const gain = d > 0 ? d : 0;
+    const loss = d < 0 ? -d : 0;
+    if (i <= period) {
+      ag += gain;
+      al += loss;
+      if (i === period) {
+        ag /= period;
+        al /= period;
+        out[i] = al === 0 ? 100 : 100 - 100 / (1 + ag / al);
+      }
+      continue;
+    }
+    ag = (ag * (period - 1) + gain) / period;
+    al = (al * (period - 1) + loss) / period;
+    out[i] = al === 0 ? 100 : 100 - 100 / (1 + ag / al);
+  }
+  return out;
+}
+
 function drawStock(w) {
   const cv = w.canvas;
   const wrap = cv.parentElement;
@@ -1809,11 +1931,42 @@ function drawStock(w) {
   const colUp = css.getPropertyValue("--hl-string").trim() || "#4c6";
   const colDown = css.getPropertyValue("--danger").trim() || "#e55";
   const colSurface = css.getPropertyValue("--surface").trim() || "#222";
+  const colSma50 = css.getPropertyValue("--hl-number").trim() || "#fa0";
+  const colSma100 = css.getPropertyValue("--hl-func").trim() || "#8cf";
+  const colSma200 = css.getPropertyValue("--hl-type").trim() || "#7d7";
+  const colSig = css.getPropertyValue("--hl-attr").trim() || "#ec9";
 
   const dpr = window.devicePixelRatio || 1;
   const W = Math.max(200, wrap.clientWidth);
-  // expanded charts fill the window; inline ones keep a fixed height
-  const H = w.expanded ? Math.max(220, wrap.clientHeight) : 300;
+  // indicator panes (RSI, MACD) stack below the main plot. Inline charts
+  // grow the canvas for them; the expanded chart fills the window, so there
+  // the panes eat into the main plot instead of pushing it out of sight.
+  const ind = w.view.ind || {};
+  const paneH = w.expanded ? 77 : 64; // ~20% taller panes in the full window
+  const paneGap = 6;
+  // panes only count when the visible window actually has values: short
+  // ranges like 1W (~6 candles) leave RSI/MACD empty and must not reserve
+  // dead space for them.
+  const rawCandles = (w.data && w.data.candles) || [];
+  const winAny = (series) => {
+    const z0a = w.zoom ? Math.max(0, w.zoom.i0) : 0;
+    const z1a = w.zoom ? Math.min(rawCandles.length - 1, w.zoom.i1) : rawCandles.length - 1;
+    for (let i = Math.max(0, Math.floor(z0a)); i <= Math.min(rawCandles.length - 1, Math.ceil(z1a)); i++) {
+      if (series[i] !== null) return true;
+    }
+    return false;
+  };
+  let panesH = 0;
+  if (rawCandles.length) {
+    const c0 = rawCandles.map((c) => c[4]);
+    if (ind.rsi && winAny(rsiSeries(c0, 14))) panesH += paneH + paneGap;
+    const m0 = macdSeries(c0);
+    if (ind.macd && (winAny(m0.macd) || winAny(m0.signal))) panesH += paneH + paneGap;
+  }
+  const H = Math.max(
+    w.expanded ? Math.max(220, wrap.clientHeight) : 300 + panesH,
+    panesH + 48 + 120 // keep the price plot readable even on short windows
+  );
   cv.width = Math.round(W * dpr);
   cv.height = Math.round(H * dpr);
   cv.style.width = W + "px";
@@ -1842,7 +1995,7 @@ function drawStock(w) {
 
   const padL = 10, padR = 62, padT = 26, padB = 22;
   const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
+  const plotH = H - padT - padB - panesH;
   const n = candles.length;
   // visible zoom window, in absolute candle indices
   const z0 = w.zoom ? Math.max(0, w.zoom.i0) : 0;
@@ -1894,6 +2047,7 @@ function drawStock(w) {
   const fmtTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
   const fmtDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
   const fmtDateY = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "2-digit" });
+  const fmtDateTime = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
   const withYear = w.view.range === "5y" || w.view.range === "max" || (candles[0][0] && new Date(candles[0][0] * 1000).getFullYear() !== new Date(candles[n - 1][0] * 1000).getFullYear());
   g.textAlign = "center";
   g.textBaseline = "top";
@@ -1908,13 +2062,39 @@ function drawStock(w) {
     g.fillText(label, Math.max(padL + 18, Math.min(W - padR - 18, xAt(i))), H - padB + 6);
   }
 
+  // volume bars at the bottom of the main plot, behind the series
+  if (ind.vol) {
+    let maxV = 0;
+    for (let i = iFirst; i <= iLast; i++) {
+      const v = candles[i][5] || 0;
+      if (v > maxV) maxV = v;
+    }
+    if (maxV > 0) {
+      const volH = Math.max(24, plotH * 0.22);
+      const yBase = padT + plotH;
+      const bw = Math.max(1, Math.min(35, step * 0.6));
+      g.save();
+      g.beginPath();
+      g.rect(padL, padT, plotW, plotH);
+      g.clip();
+      g.globalAlpha = 0.3;
+      for (let i = iFirst; i <= iLast; i++) {
+        const v = candles[i][5] || 0;
+        const bh = (v / maxV) * volH;
+        g.fillStyle = candles[i][4] >= candles[i][1] ? colUp : colDown;
+        g.fillRect(xAt(i) - bw / 2, yBase - bh, bw, bh);
+      }
+      g.restore();
+    }
+  }
+
   // series (clipped to the plot so a zoomed window never bleeds out)
   g.save();
   g.beginPath();
   g.rect(padL, 0, plotW, H);
   g.clip();
   if (w.view.type === "candle") {
-    const bw = Math.max(1, Math.min(9, step * 0.7));
+    const bw = Math.max(1, Math.min(41, step * 0.7));
     for (let i = iFirst; i <= iLast; i++) {
       const [, o, h, l, c] = candles[i];
       const upBar = c >= o;
@@ -1953,6 +2133,199 @@ function drawStock(w) {
   }
   g.restore();
 
+  const closes = candles.map((c) => c[4]);
+
+  // SMA overlays on the main plot; period labels go in the price gutter
+  if (ind.sma) {
+    const smas = [[50, colSma50], [100, colSma100], [200, colSma200]];
+    const labels = [];
+    g.save();
+    g.beginPath();
+    g.rect(padL, 0, plotW, H);
+    g.clip();
+    for (const [period, col] of smas) {
+      const series = smaSeries(closes, period);
+      g.beginPath();
+      let started = false;
+      for (let i = iFirst; i <= iLast; i++) {
+        const v = series[i];
+        if (v === null) { started = false; continue; }
+        const x = xAt(i), y = yAt(v);
+        if (!started) { g.moveTo(x, y); started = true; } else g.lineTo(x, y);
+      }
+      g.strokeStyle = col;
+      g.lineWidth = 1.2;
+      g.stroke();
+      for (let i = iLast; i >= iFirst; i--) {
+        if (series[i] === null) continue;
+        const y = yAt(series[i]);
+        if (y >= padT && y <= padT + plotH) labels.push([String(period), y, col]);
+        break;
+      }
+    }
+    g.restore();
+    g.textAlign = "left";
+    g.textBaseline = "middle";
+    for (const [text, y, col] of labels) {
+      g.fillStyle = col;
+      g.fillText(text, W - padR + 6, y);
+    }
+  }
+
+  // indicator panes below the main plot
+  const paneFrame = (top, title) => {
+    g.strokeStyle = colHair;
+    g.lineWidth = 1;
+    g.strokeRect(padL + 0.5, top + 0.5, plotW - 1, paneH - 1);
+    g.fillStyle = colMuted;
+    g.textAlign = "left";
+    g.textBaseline = "top";
+    g.fillText(title, padL + 4, top + 3);
+  };
+  let paneTop = padT + plotH + paneGap;
+  const inWin = (s) => {
+    for (let i = iFirst; i <= iLast; i++) if (s[i] !== null) return true;
+    return false;
+  };
+  if (ind.rsi) {
+    const rsi = rsiSeries(closes, 14);
+    if (inWin(rsi)) {
+      paneFrame(paneTop, "RSI(14)");
+    const yR = (v) => paneTop + 12 + (1 - v / 100) * (paneH - 16);
+    g.save();
+    g.beginPath();
+    g.rect(padL, paneTop, plotW, paneH);
+    g.clip();
+    // lighter band between the 30 and 70 levels
+    const y70 = yR(70), y30 = yR(30);
+    g.globalAlpha = 0.1;
+    g.fillStyle = colText;
+    g.fillRect(padL, y70, plotW, y30 - y70);
+    g.globalAlpha = 1;
+    // gradient fills: overbought above 70, oversold below 30. The gradient
+    // spans each run's own extreme so shallow exceedances stay visible.
+    const runFill = (cond, yBound, isOver, col) => {
+      let run = null;
+      const flush = () => {
+        if (!run) return;
+        const yFar = isOver
+          ? Math.min(yR(run.max), yBound - 1)
+          : Math.max(yR(run.min), yBound + 1);
+        const grad = g.createLinearGradient(0, yFar, 0, yBound);
+        grad.addColorStop(0, fadeColor(col, 0.5));
+        grad.addColorStop(1, fadeColor(col, 0.03));
+        g.fillStyle = grad;
+        g.beginPath();
+        g.moveTo(run.x0, yBound);
+        for (const pt of run.pts) g.lineTo(pt[0], pt[1]);
+        g.lineTo(run.x1, yBound);
+        g.closePath();
+        g.fill();
+        run = null;
+      };
+      for (let i = iFirst; i <= iLast; i++) {
+        const v = rsi[i];
+        if (v === null || !cond(v)) { flush(); continue; }
+        const x = xAt(i), y = yR(v);
+        if (!run) run = { x0: x, x1: x, pts: [], max: v, min: v };
+        run.x1 = x;
+        run.max = Math.max(run.max, v);
+        run.min = Math.min(run.min, v);
+        run.pts.push([x, y]);
+      }
+      flush();
+    };
+    runFill((v) => v > 70, y70, true, colUp);
+    runFill((v) => v < 30, y30, false, colDown);
+    // dotted 30/70 levels
+    g.setLineDash([1, 3]);
+    g.strokeStyle = colMuted;
+    g.lineWidth = 1;
+    for (const lvl of [30, 70]) {
+      const y = Math.round(yR(lvl)) + 0.5;
+      g.beginPath();
+      g.moveTo(padL, y);
+      g.lineTo(W - padR, y);
+      g.stroke();
+    }
+    g.setLineDash([]);
+    g.beginPath();
+    let started = false;
+    for (let i = iFirst; i <= iLast; i++) {
+      const v = rsi[i];
+      if (v === null) { started = false; continue; }
+      const x = xAt(i), y = yR(v);
+      if (!started) { g.moveTo(x, y); started = true; } else g.lineTo(x, y);
+    }
+    g.strokeStyle = colUp;
+    g.lineWidth = 1.4;
+    g.stroke();
+    g.restore();
+    g.fillStyle = colMuted;
+    g.textAlign = "left";
+    g.textBaseline = "middle";
+    g.fillText("70", W - padR + 6, yR(70));
+    g.fillText("30", W - padR + 6, yR(30));
+    paneTop += paneH + paneGap;
+    }
+  }
+  if (ind.macd) {
+    const m = macdSeries(closes);
+    if (inWin(m.macd) || inWin(m.signal)) {
+      paneFrame(paneTop, "MACD(12,26,9)");
+    let maxAbs = 1e-9;
+    for (let i = iFirst; i <= iLast; i++) {
+      for (const v of [m.macd[i], m.signal[i]]) {
+        if (v !== null && Math.abs(v) > maxAbs) maxAbs = Math.abs(v);
+      }
+    }
+    const yM = (v) => paneTop + paneH / 2 - (v / maxAbs) * (paneH / 2 - 6);
+    g.save();
+    g.beginPath();
+    g.rect(padL, paneTop, plotW, paneH);
+    g.clip();
+    g.strokeStyle = colHair;
+    g.lineWidth = 1;
+    const y0 = Math.round(yM(0)) + 0.5;
+    g.beginPath();
+    g.moveTo(padL, y0);
+    g.lineTo(W - padR, y0);
+    g.stroke();
+    const bw = Math.max(1, Math.min(35, step * 0.6));
+    g.globalAlpha = 0.5;
+    for (let i = iFirst; i <= iLast; i++) {
+      const mv = m.macd[i], sv = m.signal[i];
+      if (mv === null || sv === null) continue;
+      const hgv = mv - sv;
+      g.fillStyle = hgv >= 0 ? colUp : colDown;
+      const top = Math.min(y0, yM(hgv));
+      g.fillRect(xAt(i) - bw / 2, top, bw, Math.max(1, Math.abs(y0 - yM(hgv))));
+    }
+    g.globalAlpha = 1;
+    const line = (series, col) => {
+      g.beginPath();
+      let started = false;
+      for (let i = iFirst; i <= iLast; i++) {
+        const v = series[i];
+        if (v === null) { started = false; continue; }
+        const x = xAt(i), y = yM(v);
+        if (!started) { g.moveTo(x, y); started = true; } else g.lineTo(x, y);
+      }
+      g.strokeStyle = col;
+      g.lineWidth = 1.3;
+      g.stroke();
+    };
+    line(m.macd, colSma100);
+    line(m.signal, colSig);
+    g.restore();
+    g.fillStyle = colMuted;
+    g.textAlign = "left";
+    g.textBaseline = "middle";
+    g.fillText(stockPrice(maxAbs), W - padR + 6, yM(maxAbs));
+    g.fillText("0", W - padR + 6, yM(0));
+    }
+  }
+
   // last price dashed line + axis chip
   const last = candles[n - 1][4];
   const yLast = yAt(last);
@@ -1973,6 +2346,13 @@ function drawStock(w) {
   g.textBaseline = "middle";
   g.fillText(chipText, W - padR + 7, yLast);
 
+  // crosshair index, computed before the measure band so the summary box
+  // can stack under the OHLC legend instead of colliding with it on narrow
+  // screens (both used to share the top row).
+  const rawIdx = w.drag && w.measure ? w.measure.b : w.hover;
+  const idx = Math.max(iFirst, Math.min(iLast, rawIdx));
+  const legendShown = idx >= 0 && idx < n;
+
   // measure band
   if (w.measure && w.measure.a !== w.measure.b) {
     const a = Math.min(w.measure.a, w.measure.b);
@@ -1984,10 +2364,10 @@ function drawStock(w) {
     g.clip();
     g.globalAlpha = 0.12;
     g.fillStyle = colAccent;
-    g.fillRect(x0, padT, x1 - x0, plotH);
+    g.fillRect(x0, padT, x1 - x0, plotH + panesH);
     g.globalAlpha = 1;
     g.strokeStyle = colAccent;
-    g.strokeRect(x0 + 0.5, padT + 0.5, x1 - x0 - 1, plotH - 1);
+    g.strokeRect(x0 + 0.5, padT + 0.5, x1 - x0 - 1, plotH + panesH - 1);
     g.restore();
 
     const ca = candles[a], cb = candles[b];
@@ -2000,20 +2380,19 @@ function drawStock(w) {
     g.textBaseline = "middle";
     const tw = g.measureText(label).width + 14;
     const lx = Math.max(padL, Math.min(W - padR - tw, (x0 + x1) / 2 - tw / 2));
+    const ly = legendShown ? padT : 4; // below the legend row when it is shown
     g.fillStyle = colSurface;
     g.strokeStyle = colAccent;
     g.beginPath();
-    g.roundRect(lx, 4, tw, 18, 4);
+    g.roundRect(lx, ly, tw, 18, 4);
     g.fill();
     g.stroke();
     g.fillStyle = dPrice >= 0 ? colUp : colDown;
-    g.fillText(label, lx + 7, 13);
+    g.fillText(label, lx + 7, ly + 9);
   }
 
   // crosshair + OHLC legend
-  const rawIdx = w.drag && w.measure ? w.measure.b : w.hover;
-  const idx = Math.max(iFirst, Math.min(iLast, rawIdx));
-  if (idx >= 0 && idx < n) {
+  if (legendShown) {
     const [, o, h, l, c] = candles[idx];
     const x = xAt(idx), y = yAt(c);
     g.save();
@@ -2021,7 +2400,7 @@ function drawStock(w) {
     g.strokeStyle = colMuted;
     g.beginPath();
     g.moveTo(x, padT);
-    g.lineTo(x, padT + plotH);
+    g.lineTo(x, H - padB);
     g.moveTo(padL, y);
     g.lineTo(W - padR, y);
     g.stroke();
@@ -2050,6 +2429,25 @@ function drawStock(w) {
       "  " + (dp >= 0 ? "+" : "") + dp.toFixed(2) + "%",
       padL, 13
     );
+
+    // date (plus the time when the bars are finer than weekly) on the time
+    // axis, right under the crosshair
+    const gapDays = visCount > 1
+      ? (candles[iLast][0] - candles[iFirst][0]) / 86400 / (visCount - 1)
+      : 0;
+    const axisWhen = gapDays > 0 && gapDays < 5
+      ? fmtDateTime.format(d)
+      : withYear ? fmtDateY.format(d) : fmtDate.format(d);
+    const aw = g.measureText(axisWhen).width + 12;
+    const ax = Math.max(padL, Math.min(W - padR - aw, x - aw / 2));
+    g.fillStyle = colText;
+    g.beginPath();
+    g.roundRect(ax, H - padB + 2, aw, 16, 4);
+    g.fill();
+    g.fillStyle = colSurface;
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText(axisWhen, ax + aw / 2, H - padB + 10);
   }
 
   // toolbar state reflects the widget

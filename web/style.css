@@ -349,6 +349,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  flex-wrap: wrap;
   padding: 0 12px 8px;
 }
 
@@ -391,6 +392,15 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 }
 
 .stock-type:hover { color: var(--text); }
+
+/* indicator toggle chips (SMA / RSI / MACD / VOL) */
+.stock-ind { display: flex; gap: 4px; }
+
+.stock-ind-btn.active {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
 
 /* expanded: the chart (without news) fills the whole window */
 .stock-widget.expanded {

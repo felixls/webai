@@ -24,17 +24,24 @@ const (
 	newsCount = 8
 )
 
-// stockRangeIntervals maps a chart range to the candle interval Yahoo serves
-// for it, mirroring the granularity trading-view style UIs use.
-var stockRangeIntervals = map[string]string{
-	"1d":  "5m",
-	"5d":  "60m",
-	"1wk": "1d",
-	"1mo": "1d",
-	"ytd": "1d",
-	"1y":  "1d",
-	"5y":  "1wk",
-	"max": "1mo",
+// stockRangeIntervals maps a chart range to the Yahoo request serving it:
+// the window (range) plus the candle interval. W and M are weekly and
+// monthly timeframes, so they pick their own window and bar interval
+// instead of slicing daily bars into one week or one month.
+type yahooChartSpec struct {
+	win      string
+	interval string
+}
+
+var stockRangeIntervals = map[string]yahooChartSpec{
+	"1d":  {"1d", "5m"},
+	"5d":  {"5d", "60m"},
+	"1wk": {"1y", "1wk"}, // W timeframe: a year of weekly candles
+	"1mo": {"5y", "1mo"}, // M timeframe: five years of monthly candles
+	"ytd": {"ytd", "1d"},
+	"1y":  {"1y", "1d"},
+	"5y":  {"5y", "1wk"},
+	"max": {"max", "1mo"},
 }
 
 // normalizeStockRange maps whatever the model or browser sent onto one of the
@@ -158,10 +165,10 @@ func (s *server) stockData(r *http.Request, ticker, rng string) (map[string]any,
 	}
 	stockCacheMu.Unlock()
 
-	interval := stockRangeIntervals[rng]
+	spec := stockRangeIntervals[rng]
 	var chart yahooChartResp
 	path := fmt.Sprintf("/v8/finance/chart/%s?range=%s&interval=%s&includePrePost=false",
-		url.PathEscape(ticker), rng, interval)
+		url.PathEscape(ticker), spec.win, spec.interval)
 	if err := s.getJSON(r, path, 20*time.Second, &chart); err != nil {
 		return nil, err
 	}
