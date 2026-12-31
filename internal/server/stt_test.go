@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"bufio"
@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/felixls/webai/config"
 )
 
 func TestSTTAddr(t *testing.T) {
@@ -164,7 +166,7 @@ func TestHandleSTT(t *testing.T) {
 		}
 	}()
 
-	srv := &server{cfg: config{sttURL: ln.Addr().String()}, client: newHTTPClient()}
+	srv := &server{cfg: config.Config{STTURL: ln.Addr().String()}, client: newHTTPClient()}
 	req := httptest.NewRequest("POST", "/api/stt", bytes.NewReader(makeWav(16000, 1, []float64{0.5, -0.5})))
 	req.Header.Set("Content-Type", "audio/wav")
 	w := httptest.NewRecorder()

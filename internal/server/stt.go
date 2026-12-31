@@ -1,4 +1,4 @@
-package main
+package server
 
 // Speech-to-text via the Wyoming protocol (rhasspy/wyoming): the browser
 // records the microphone, the server forwards 16 kHz mono PCM to a Wyoming
@@ -66,7 +66,7 @@ func sttAddr(raw string) (string, error) {
 // WAV (16-bit PCM; any rate/channel layout is converted), and the Wyoming
 // address comes from the X-Web-Stt-Url header or the server flag/env.
 func (s *server) handleSTT(w http.ResponseWriter, r *http.Request) {
-	addr := s.cfg.sttURL
+	addr := s.cfg.STTURL
 	if v := strings.TrimSpace(r.Header.Get("X-Web-Stt-Url")); v != "" {
 		addr = v
 	}

@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"encoding/json"
@@ -10,15 +10,17 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/felixls/webai/config"
 )
 
 func testServer(engineURL string) *server {
-	return &server{cfg: config{engine: engineURL}, client: newHTTPClient()}
+	return &server{cfg: config.Config{Engine: engineURL}, client: newHTTPClient()}
 }
 
 func TestHealthEndpoints(t *testing.T) {
 	srv := testServer("http://engine:8080")
-	mux := srv.mux(os.DirFS("web"))
+	mux := srv.mux(os.DirFS("../../web"))
 	for _, path := range []string{"/live", "/ready"} {
 		rr := httptest.NewRequest("GET", path, nil)
 		w := httptest.NewRecorder()
@@ -35,7 +37,7 @@ func TestHealthEndpoints(t *testing.T) {
 // to a login page and Chrome on Android reports "this app cannot be installed".
 func TestPWAInstallAssets(t *testing.T) {
 	srv := testServer("http://engine:8080")
-	mux := srv.mux(os.DirFS("web"))
+	mux := srv.mux(os.DirFS("../../web"))
 
 	idx := httptest.NewRecorder()
 	mux.ServeHTTP(idx, httptest.NewRequest("GET", "/", nil))
@@ -99,7 +101,7 @@ func TestModelsList(t *testing.T) {
 	defer engine.Close()
 
 	s := testServer(engine.URL)
-	s.cfg.apiKey = "secret"
+	s.cfg.APIKey = "secret"
 
 	rec := httptest.NewRecorder()
 	s.handleModels(rec, httptest.NewRequest(http.MethodGet, "/api/models", nil))
@@ -189,7 +191,7 @@ func TestChatUsesConfiguredKey(t *testing.T) {
 	defer engine.Close()
 
 	s := testServer(engine.URL)
-	s.cfg.apiKey = "secret"
+	s.cfg.APIKey = "secret"
 
 	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"m1","messages":[],"stream":true}`))
 	rec := httptest.NewRecorder()
@@ -306,7 +308,7 @@ func TestChatToolLoop(t *testing.T) {
 	defer engine.Close()
 
 	s := testServer(engine.URL)
-	s.cfg.searchURL = search.URL
+	s.cfg.SearchURL = search.URL
 
 	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"messages":[{"role":"user","content":"what is llama.cpp?"}]}`))
 	req.Header.Set("X-Web-Tools", "1")
@@ -486,7 +488,7 @@ func TestNarrate(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer down.Close()
-	s.cfg.engine = down.URL
+	s.cfg.Engine = down.URL
 	req = httptest.NewRequest(http.MethodPost, "/api/narrate", strings.NewReader(`{"text":"The server has 3.5GB of memory."}`))
 	rec = httptest.NewRecorder()
 	s.handleNarrate(rec, req)
@@ -551,7 +553,7 @@ func TestChatEngineUnreachable(t *testing.T) {
 // instead of the engine and re-streams its markdown as SSE delta events.
 func TestChatCommandBackend(t *testing.T) {
 	s := testServer("http://engine:8080")
-	s.cfg.cmd = `printf 'hi from harness\nsecond line\n'`
+	s.cfg.Cmd = `printf 'hi from harness\nsecond line\n'`
 
 	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"harness","messages":[{"role":"user","content":"x"}]}`))
 	rec := httptest.NewRecorder()
@@ -575,7 +577,7 @@ func TestChatCommandBackend(t *testing.T) {
 // {model, messages} request as JSON on stdin.
 func TestChatCommandBackendPayload(t *testing.T) {
 	s := testServer("http://engine:8080")
-	s.cfg.cmd = `read req; printf '%s' "$req"` // echo the payload back as the answer
+	s.cfg.Cmd = `read req; printf '%s' "$req"` // echo the payload back as the answer
 
 	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"harness","messages":[{"role":"user","content":"x"}]}`))
 	rec := httptest.NewRecorder()
@@ -594,7 +596,7 @@ func TestChatCommandBackendPayload(t *testing.T) {
 // the error message.
 func TestChatCommandBackendFailure(t *testing.T) {
 	s := testServer("http://engine:8080")
-	s.cfg.cmd = `echo boom >&2; exit 3`
+	s.cfg.Cmd = `echo boom >&2; exit 3`
 
 	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"harness","messages":[]}`))
 	rec := httptest.NewRecorder()
@@ -611,7 +613,7 @@ func TestChatCommandBackendFailure(t *testing.T) {
 // single "harness" entry instead of querying the engine.
 func TestModelsCommandBackend(t *testing.T) {
 	s := testServer("http://engine:8080")
-	s.cfg.cmd = "true"
+	s.cfg.Cmd = "true"
 
 	rec := httptest.NewRecorder()
 	s.handleModels(rec, httptest.NewRequest(http.MethodGet, "/api/models", nil))
@@ -634,7 +636,7 @@ func TestModelsCommandBackend(t *testing.T) {
 func TestNarrateCommandBackend(t *testing.T) {
 	s := testServer("http://engine:8080")
 
-	s.cfg.cmd = `printf 'The server has three point five gigabytes of memory.'`
+	s.cfg.Cmd = `printf 'The server has three point five gigabytes of memory.'`
 	rec := httptest.NewRecorder()
 	s.handleNarrate(rec, httptest.NewRequest(http.MethodPost, "/api/narrate", strings.NewReader(`{"model":"harness","text":"The server has 3.5GB of memory."}`)))
 	if rec.Code != http.StatusOK {
@@ -644,7 +646,7 @@ func TestNarrateCommandBackend(t *testing.T) {
 		t.Errorf("body = %s, want the rewritten text", rec.Body.String())
 	}
 
-	s.cfg.cmd = `exit 1`
+	s.cfg.Cmd = `exit 1`
 	rec = httptest.NewRecorder()
 	s.handleNarrate(rec, httptest.NewRequest(http.MethodPost, "/api/narrate", strings.NewReader(`{"model":"harness","text":"The server has 3.5GB of memory."}`)))
 	if rec.Code != http.StatusOK {
@@ -673,8 +675,8 @@ func TestTTSProxy(t *testing.T) {
 	defer kokoro.Close()
 
 	s := testServer(kokoro.URL)
-	s.cfg.ttsURL = kokoro.URL
-	s.cfg.ttsKey = "srv-key"
+	s.cfg.TTSURL = kokoro.URL
+	s.cfg.TTSKey = "srv-key"
 
 	rec := httptest.NewRecorder()
 	s.handleTTS(rec, httptest.NewRequest(http.MethodPost, "/api/tts", strings.NewReader(`{"text":"hello there"}`)))
@@ -735,8 +737,8 @@ func TestTTSVoices(t *testing.T) {
 	defer kokoro.Close()
 
 	s := testServer(kokoro.URL)
-	s.cfg.ttsURL = kokoro.URL
-	s.cfg.ttsKey = "srv-key"
+	s.cfg.TTSURL = kokoro.URL
+	s.cfg.TTSKey = "srv-key"
 
 	get := func() map[string]any {
 		rec := httptest.NewRecorder()
@@ -771,7 +773,7 @@ func TestTTSVoices(t *testing.T) {
 
 	// upstream failure keeps the browser fallback
 	mode = "empty"
-	s.cfg.ttsURL = kokoro.URL + "/missing"
+	s.cfg.TTSURL = kokoro.URL + "/missing"
 	out = get()
 	if fmt.Sprint(out["ids"]) != "[]" {
 		t.Errorf("voices = %v, want [] on failure", out["ids"])

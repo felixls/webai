@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"encoding/json"
@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/felixls/webai/config"
 )
 
 // fakeSearch serves the agent-search /api/search endpoint: youtube.com hits
@@ -51,7 +53,7 @@ func fakeSearch(t *testing.T, productShops string) *server {
 	}))
 	t.Cleanup(ts.Close)
 	return &server{
-		cfg:    config{searchURL: ts.URL, productShops: productShops},
+		cfg:    config.Config{SearchURL: ts.URL, ProductShops: productShops},
 		client: newHTTPClient(),
 	}
 }

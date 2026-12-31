@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"bytes"
@@ -229,7 +229,7 @@ func (s *server) runTool(r *http.Request, name string, args map[string]any) stri
 // postSearchAPI calls the agent-search service, the same backend the pi
 // web-search and web-fetch tools use.
 func (s *server) postSearchAPI(r *http.Request, path string, payload map[string]any, timeout time.Duration) (map[string]any, error) {
-	base := strings.TrimRight(strings.TrimSpace(s.cfg.searchURL), "/")
+	base := strings.TrimRight(strings.TrimSpace(s.cfg.SearchURL), "/")
 	if base == "" {
 		return nil, fmt.Errorf("search API not configured")
 	}

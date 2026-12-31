@@ -1,21 +1,95 @@
-package main
+package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/felixls/webai/config"
 )
 
 type server struct {
-	cfg    config
-	client *http.Client
+	cfg     config.Config
+	client  *http.Client
+	web     fs.FS
+	httpSrv *http.Server
+}
+
+// NewServer builds the server with its HTTP client and the embedded web FS.
+func NewServer(cfg config.Config, web fs.FS) *server {
+	return &server{cfg: cfg, client: newHTTPClient(), web: web}
+}
+
+// Start serves the mux until ctx is cancelled, then shuts down gracefully;
+// it returns nil after ErrServerClosed so callers see a clean exit.
+func (s *server) Start(ctx context.Context) error {
+	s.httpSrv = &http.Server{Addr: s.cfg.Listen, Handler: s.mux(s.web), ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		sc, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = s.httpSrv.Shutdown(sc)
+	}()
+	err := s.httpSrv.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+// Shutdown gracefully stops the listener.
+func (s *server) Shutdown(ctx context.Context) error {
+	if s.httpSrv == nil {
+		return nil
+	}
+	return s.httpSrv.Shutdown(ctx)
+}
+
+// mux builds the HTTP handler; split out so tests can exercise the routes
+// without serving.
+func (s *server) mux(web fs.FS) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /live", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	// Serve the PWA manifest with the right content type: Go's mime table
+	// does not know .webmanifest, so FileServer would send octet-stream.
+	mux.HandleFunc("GET /manifest.webmanifest", func(w http.ResponseWriter, r *http.Request) {
+		b, err := fs.ReadFile(web, "manifest.webmanifest")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/manifest+json")
+		_, _ = w.Write(b)
+	})
+	mux.Handle("/", http.FileServer(http.FS(web)))
+	mux.HandleFunc("GET /api/config", s.handleConfig)
+	mux.HandleFunc("GET /api/models", s.handleModels)
+	mux.HandleFunc("GET /api/caps", s.handleCaps)
+	mux.HandleFunc("POST /api/followups", s.handleFollowups)
+	mux.HandleFunc("POST /api/narrate", s.handleNarrate)
+	mux.HandleFunc("POST /api/chat", s.handleChat)
+	mux.HandleFunc("POST /api/tts", s.handleTTS)
+	mux.HandleFunc("GET /api/tts/voices", s.handleTTSVoices)
+	mux.HandleFunc("POST /api/stt", s.handleSTT)
+	mux.HandleFunc("GET /api/stock", s.handleStock)
+	mux.HandleFunc("GET /api/weather", s.handleWeather)
+	mux.HandleFunc("GET /api/product", s.handleProduct)
+	mux.HandleFunc("GET /api/recipe", s.handleRecipe)
+	mux.HandleFunc("GET /api/wiki", s.handleWiki)
+	mux.HandleFunc("GET /api/media", s.handleMedia)
+	mux.HandleFunc("GET /api/clock", s.handleClock)
+	return mux
 }
 
 func newHTTPClient() *http.Client {
@@ -39,8 +113,8 @@ type engineTarget struct {
 // X-Engine-Key headers let the browser switch engine or key without a
 // server restart; the flags/env values are the fallback.
 func (s *server) resolveEngine(r *http.Request) (engineTarget, error) {
-	base := s.cfg.engine
-	key := s.cfg.apiKey
+	base := s.cfg.Engine
+	key := s.cfg.APIKey
 	if v := strings.TrimSpace(r.Header.Get("X-Engine-Url")); v != "" {
 		base = v
 	}
@@ -85,13 +159,13 @@ func writeError(w http.ResponseWriter, status int, msg, code string) {
 
 func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"engine":    s.cfg.engine,
-		"cmd":       s.cfg.cmd,
-		"hasKey":    s.cfg.apiKey != "",
-		"hasSearch": strings.TrimSpace(s.cfg.searchURL) != "",
-		"ttsUrl":    s.cfg.ttsURL,
-		"hasTtsKey": s.cfg.ttsKey != "",
-		"sttUrl":    s.cfg.sttURL,
+		"engine":    s.cfg.Engine,
+		"cmd":       s.cfg.Cmd,
+		"hasKey":    s.cfg.APIKey != "",
+		"hasSearch": strings.TrimSpace(s.cfg.SearchURL) != "",
+		"ttsUrl":    s.cfg.TTSURL,
+		"hasTtsKey": s.cfg.TTSKey != "",
+		"sttUrl":    s.cfg.STTURL,
 	})
 }
 
@@ -106,7 +180,7 @@ type ttsReq struct {
 // the server flag/env; the URL is server-side only (kokoro is a homelab
 // service the browser cannot always reach directly with a key).
 func (s *server) handleTTS(w http.ResponseWriter, r *http.Request) {
-	tts, err := normalizeEngine(s.cfg.ttsURL, s.cfg.ttsKey)
+	tts, err := normalizeEngine(s.cfg.TTSURL, s.cfg.TTSKey)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error(), "")
 		return
@@ -179,7 +253,7 @@ type ttsVoiceList struct {
 // an empty list and narrated-style 200 so the browser keeps its fallback.
 func (s *server) handleTTSVoices(w http.ResponseWriter, r *http.Request) {
 	empty := map[string]any{"voices": []string{}}
-	tts, err := normalizeEngine(s.cfg.ttsURL, s.cfg.ttsKey)
+	tts, err := normalizeEngine(s.cfg.TTSURL, s.cfg.TTSKey)
 	if err != nil {
 		writeJSON(w, http.StatusOK, empty)
 		return
@@ -244,7 +318,7 @@ type propsCaps struct {
 // its /props endpoint, so the UI can offer them. Engines without the field
 // answer with an empty list; the UI then falls back to a free-text input.
 func (s *server) handleCaps(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.cmd != "" {
+	if s.cfg.Cmd != "" {
 		// the harness manages its own reasoning and context window
 		writeJSON(w, http.StatusOK, map[string]any{"reasoning_effort_levels": []string{}, "context_size": 0})
 		return
@@ -278,7 +352,7 @@ func (s *server) handleCaps(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleModels(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.cmd != "" {
+	if s.cfg.Cmd != "" {
 		// single picker entry; the wrapper receives it as the model field and
 		// decides the real model (its own default when it is cmdModelName).
 		writeJSON(w, http.StatusOK, map[string]any{"models": []string{cmdModelName}})
@@ -348,9 +422,9 @@ func (s *server) handleFollowups(w http.ResponseWriter, r *http.Request) {
 	}
 
 	content := ""
-	if s.cfg.cmd != "" {
+	if s.cfg.Cmd != "" {
 		// best effort: a failing harness just means no follow-up chips
-		out, _ := runCommand(r.Context(), s.cfg.cmd, map[string]any{
+		out, _ := runCommand(r.Context(), s.cfg.Cmd, map[string]any{
 			"model":    req.Model,
 			"messages": []map[string]any{{"role": "user", "content": followupPrompt(req.Messages)}},
 		}, nil)
@@ -487,9 +561,9 @@ func (s *server) handleNarrate(w http.ResponseWriter, r *http.Request) {
 
 	out := answer
 	narrated := false
-	if s.cfg.cmd != "" {
+	if s.cfg.Cmd != "" {
 		// best effort: a failing harness leaves the original text
-		if rewrote, err := runCommand(r.Context(), s.cfg.cmd, map[string]any{
+		if rewrote, err := runCommand(r.Context(), s.cfg.Cmd, map[string]any{
 			"model":    req.Model,
 			"messages": []map[string]any{{"role": "user", "content": narratePrompt(answer)}},
 		}, nil); err == nil {
@@ -604,7 +678,7 @@ func cleanFollowups(lines []string) []string {
 }
 
 func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.cmd != "" {
+	if s.cfg.Cmd != "" {
 		s.handleChatCommand(w, r)
 		return
 	}
@@ -748,7 +822,11 @@ const widgetHint = "UI conventions for this chat: the browser replaces fenced bl
 	"- Stock chart or price data for a ticker: fence with language stock-chart, first line the Yahoo Finance ticker (optionally followed by an initial range like 1y or 1mo).\n" +
 	"- Weather for a place: fence with language weather, first line the place name.\n" +
 	"- Product prices, reviews or comparison (even when you answer from your own knowledge): ALWAYS include a fence with language product and the product query on the first line, and write a short markdown comparison table plus a recommendation.\n" +
-	"Examples:\n\n```stock-chart\nDELL\n```\n\n```weather\nDublin\n```\n\n```product\nmechanical keyboard\n```\n\nDo not draw the charts yourself; place the fences where the widget should appear."
+	"- World clock / times in several places: fence with language clock, first line the places comma-separated (e.g. Dublin,Tokyo,New York).\n" +
+	"- Recipe: fence with language recipe, first line the dish or ingredient query (descriptive is fine: TheMealDB may lack the dish and the widget then lists web recipe links); the widget lists cards and opens ingredients + steps.\n" +
+	"- Background knowledge about a person, place or thing: fence with language wiki, first line the Wikipedia article title.\n" +
+	"- Books or series about a topic: fence with language media, first line the query.\n" +
+	"Examples:\n\n```stock-chart\nDELL\n```\n\n```weather\nDublin\n```\n\n```product\nmechanical keyboard\n```\n\n```clock\nDublin,Tokyo\n```\n\n```recipe\nbeef stew\n```\n\n```wiki\nDublin\n```\n\n```media\ndiscworld\n```\n\nDo not draw the charts yourself; place the fences where the widget should appear."
 
 func (s *server) handleChatCommand(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
@@ -790,7 +868,7 @@ func (s *server) handleChatCommand(w http.ResponseWriter, r *http.Request) {
 		_ = rc.Flush()
 	}
 
-	_, err := runCommand(r.Context(), s.cfg.cmd, payload, emit)
+	_, err := runCommand(r.Context(), s.cfg.Cmd, payload, emit)
 	if err != nil && !started {
 		writeError(w, http.StatusBadGateway, "command backend: "+err.Error(), "")
 		return

@@ -1,4 +1,4 @@
-package main
+package server
 
 // Weather data from keyless public APIs: Open-Meteo (geocoding, forecast and
 // air quality) plus NOAA SWPC for space weather. The weather_forecast tool
@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/felixls/webai/config"
 )
 
 // weather cache: forecasts move slowly, so repeat lookups of the same place
@@ -31,14 +33,6 @@ var (
 )
 
 const weatherTTL = 10 * time.Minute
-
-// keyless public APIs used for weather; overridable via config for tests.
-const (
-	defaultGeocodeURL   = "https://geocoding-api.open-meteo.com/v1/search"
-	defaultOpenMeteoURL = "https://api.open-meteo.com/v1/forecast"
-	defaultAirURL       = "https://air-quality-api.open-meteo.com/v1/air-quality"
-	defaultSWPCURL      = "https://services.swpc.noaa.gov/products"
-)
 
 // weatherCodes maps WMO weather interpretation codes to a description and an
 // emoji the UI shows next to them.
@@ -121,6 +115,7 @@ type geocodeResp struct {
 		Longitude float64 `json:"longitude"`
 		Country   string  `json:"country"`
 		Admin1    string  `json:"admin1"`
+		Timezone  string  `json:"timezone"`
 	} `json:"results"`
 }
 
@@ -206,7 +201,7 @@ func (s *server) weatherData(r *http.Request, place string) (map[string]any, err
 
 	// 1. geocode the place name
 	var geo geocodeResp
-	gbase := orDefault(s.cfg.geocodeURL, defaultGeocodeURL)
+	gbase := orDefault(s.cfg.GeocodeURL, config.DefaultGeocodeURL)
 	gquery := url.Values{"name": {place}, "count": {"1"}, "language": {"en"}, "format": {"json"}}.Encode()
 	if err := s.fetchJSON(r, gbase, "?"+gquery, 15*time.Second, &geo); err != nil {
 		return nil, err
@@ -227,7 +222,7 @@ func (s *server) weatherData(r *http.Request, place string) (map[string]any, err
 	q.Set("hourly", "temperature_2m,precipitation_probability,precipitation,relative_humidity_2m,wind_speed_10m,wind_direction_10m,weather_code,visibility,pressure_msl")
 	q.Set("daily", "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,uv_index_max,sunrise,sunset")
 	var fc forecastResp
-	fcBase := orDefault(s.cfg.openMeteoURL, defaultOpenMeteoURL)
+	fcBase := orDefault(s.cfg.OpenMeteoURL, config.DefaultOpenMeteoURL)
 	if err := s.fetchJSON(r, fcBase, "?"+q.Encode(), 20*time.Second, &fc); err != nil {
 		return nil, err
 	}
@@ -237,7 +232,7 @@ func (s *server) weatherData(r *http.Request, place string) (map[string]any, err
 	// 3. air quality at the current hour (best effort)
 	var air map[string]any
 	var aq airQualityResp
-	aqBase := orDefault(s.cfg.airURL, defaultAirURL)
+	aqBase := orDefault(s.cfg.AirURL, config.DefaultAirURL)
 	aqQuery := url.Values{
 		"latitude": {fmt.Sprintf("%g", lat)}, "longitude": {fmt.Sprintf("%g", lon)},
 		"timezone": {"auto"}, "forecast_days": {"2"},
@@ -263,7 +258,7 @@ func (s *server) weatherData(r *http.Request, place string) (map[string]any, err
 
 	// 4. space weather (best effort): latest planetary Kp and solar wind
 	var space map[string]any
-	swBase := orDefault(s.cfg.swpcURL, defaultSWPCURL)
+	swBase := orDefault(s.cfg.SwpcURL, config.DefaultSWPCURL)
 	var kpRows [][]any
 	if err := s.fetchJSON(r, swBase, "/planetary-k-index.json", 15*time.Second, &kpRows); err == nil && len(kpRows) > 1 {
 		row := kpRows[len(kpRows)-1]

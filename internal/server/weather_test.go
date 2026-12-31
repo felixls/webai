@@ -1,4 +1,4 @@
-package main
+package server
 
 // Tests for the weather feature: a fake Open-Meteo/NOAA server exercises
 // /api/weather and the weather_forecast tool summary end to end.
@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/felixls/webai/config"
 )
 
 // fakeWeather serves the geocoding, forecast, air quality and space weather
@@ -108,11 +110,11 @@ func fakeWeather(t *testing.T, knownPlace string) (*server, *httptest.Server) {
 	})
 
 	ts := httptest.NewServer(mux)
-	srv := &server{cfg: config{
-		geocodeURL:   ts.URL + "/v1/search",
-		openMeteoURL: ts.URL + "/v1/forecast",
-		airURL:       ts.URL + "/v1/air-quality",
-		swpcURL:      ts.URL,
+	srv := &server{cfg: config.Config{
+		GeocodeURL:   ts.URL + "/v1/search",
+		OpenMeteoURL: ts.URL + "/v1/forecast",
+		AirURL:       ts.URL + "/v1/air-quality",
+		SwpcURL:      ts.URL,
 	}, client: newHTTPClient()}
 	return srv, ts
 }

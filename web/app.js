@@ -121,9 +121,12 @@ function msgUid(msg) {
 // keep their content; links keep their text. SVG charts are dropped: they
 // are visual, and their labels and coordinates read badly aloud.
 function speakableText(md) {
+  // fences whose widgets carry the information visually: reading them aloud
+  // adds nothing but a list of tickers or place names.
+  const DROP = new Set(["stock-chart", "weather", "product", "clock", "recipe", "wiki", "media"]);
   let s = md;
   s = s.replace(/```([^\n`]*)\n?([\s\S]*?)(?:```|$)/g, (_m, lang, body) =>
-    isSvgCode(body, lang) || (lang || "").toLowerCase() === "stock-chart" || (lang || "").toLowerCase() === "weather" || (lang || "").toLowerCase() === "product" ? "\n" : "\n" + body + "\n"
+    isSvgCode(body, lang) || DROP.has((lang || "").toLowerCase()) ? "\n" : "\n" + body + "\n"
   );
   s = s.replace(/`([^`]+)`/g, "$1");
   s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
@@ -1066,7 +1069,8 @@ function codeBlock(b) {
     // a stock-chart fence renders the interactive widget instead of code
     return (
       '<div class="stock-embed" data-ticker="' + esc(spec.ticker) +
-      '" data-range="' + esc(spec.range) + '"></div>'
+      '" data-range="' + esc(spec.range) +
+      '" data-kind="' + esc(spec.kind) + '"></div>'
     );
   }
   const wspec = weatherSpec(b);
@@ -1078,6 +1082,31 @@ function codeBlock(b) {
   if (pspec) {
     // a product fence renders the interactive product search widget
     return '<div class="product-embed" data-query="' + esc(pspec.query) + '"></div>';
+  }
+  if ((b.lang || "").toLowerCase() === "mermaid") {
+    // mermaid diagrams render in place; mountMermaid swaps the source text
+    // for the SVG and keeps the source as a fallback when it fails
+    return '<div class="mermaid-embed" data-code="' + esc(b.code) + '">' + esc(b.code) + "</div>";
+  }
+  const cspec = checklistSpec(b);
+  if (cspec) {
+    return '<div class="checklist-embed" data-items="' + esc(cspec.items.join("\n")) + '"></div>';
+  }
+  const kspec = clockSpec(b);
+  if (kspec) {
+    return '<div class="clock-embed" data-places="' + esc(kspec.places) + '"></div>';
+  }
+  const rsp = recipeSpec(b);
+  if (rsp) {
+    return '<div class="recipe-embed" data-query="' + esc(rsp.query) + '"></div>';
+  }
+  const wspec2 = wikiSpec(b);
+  if (wspec2) {
+    return '<div class="wiki-embed" data-query="' + esc(wspec2.query) + '"></div>';
+  }
+  const mspec = mediaSpec(b);
+  if (mspec) {
+    return '<div class="media-embed" data-query="' + esc(mspec.query) + '"></div>';
   }
   const svg = isSvgCode(b.code, b.lang);
   const open = svg && !closedPreviews.has(b.code);
@@ -1119,7 +1148,7 @@ function renderMarkdown(src) {
   // backticks: a bare info line ("product") followed by a single query line
   // becomes a proper fence before the real extraction runs.
   src = src.replace(
-    /(^|\n)(stock-chart|weather|product)\n([^\n]{1,80})\n/g,
+    /(^|\n)(stock-chart|weather|product|clock|recipe|wiki|media)\n([^\n]{1,80})\n/g,
     (_m, pre, lang, line) => pre + "```" + lang + "\n" + line + "\n```\n",
   );
   src = src.replace(/```([^\n`]*)\n?([\s\S]*?)(?:\n?```|$)/g, (_, lang, code) => {
@@ -1357,18 +1386,23 @@ const stockWidgets = new Map(); // message uid + ":" + ticker -> widget
 
 // Parses a ```stock-chart fence: first line is "TICKER" or "TICKER range".
 function stockSpec(b) {
-  if ((b.lang || "").toLowerCase() !== "stock-chart") return null;
+  const lang = (b.lang || "").toLowerCase();
+  if (lang !== "stock-chart" && lang !== "crypto") return null;
   const line = (b.code || "").trim().split("\n")[0] || "";
   const parts = line.split(/\s+/);
   if (!parts[0] || !/^[\w.^$=-]+$/i.test(parts[0])) return null;
-  return { ticker: parts[0].toUpperCase(), range: (parts[1] || "").toLowerCase() };
+  return {
+    kind: lang === "crypto" ? "crypto" : "stock",
+    ticker: parts[0].toUpperCase(),
+    range: (parts[1] || "").toLowerCase(),
+  };
 }
 
 // Tickers already covered by a fence in the answer; the activity fallback
 // must not render a second widget for them.
 function stockFenceTickers(content) {
   const set = new Set();
-  const re = /```stock-chart[^\n]*\n([\s\S]*?)(?:```|$)/gi;
+  const re = /```(?:stock-chart|crypto)[^\n]*\n([\s\S]*?)(?:```|$)/gi;
   let m;
   while ((m = re.exec(content || ""))) {
     const t = (m[1] || "").trim().split(/\s+/)[0];
@@ -1387,7 +1421,7 @@ function mountStockEmbeds(root, m) {
     const key = msgUid(m) + ":" + ticker;
     let w = stockWidgets.get(key);
     if (!w) {
-      w = createStockWidget(ticker, embed.dataset.range, m);
+      w = createStockWidget(ticker, embed.dataset.range, m, embed.dataset.kind || "stock");
       stockWidgets.set(key, w);
     }
     w.msg = m;
@@ -1440,7 +1474,7 @@ function stockDur(secs) {
   return Math.max(1, Math.round(secs / 60)) + "m";
 }
 
-function createStockWidget(ticker, defRange, msg) {
+function createStockWidget(ticker, defRange, msg, kind) {
   const saved = (msg && msg.stockViews && msg.stockViews[ticker]) || null;
   const valid = (r) => STOCK_RANGES.some(([v]) => v === r);
   const view = {
@@ -1450,6 +1484,7 @@ function createStockWidget(ticker, defRange, msg) {
 
   const w = {
     ticker, msg, view,
+    kind: kind === "crypto" ? "crypto" : "stock",
     data: null, loadId: 0, loading: false, err: "",
     hover: -1, drag: null, measure: null, geom: null,
     expanded: false,
@@ -1461,6 +1496,12 @@ function createStockWidget(ticker, defRange, msg) {
   // header: symbol, name, price and change
   const head = document.createElement("div");
   head.className = "stock-head";
+  if (w.kind === "crypto") {
+    const coin = document.createElement("span");
+    coin.className = "stock-coin";
+    coin.textContent = "🪙";
+    head.appendChild(coin);
+  }
   const sym = document.createElement("span");
   sym.className = "stock-sym";
   sym.textContent = ticker;
@@ -2771,6 +2812,779 @@ function renderProductBody(w) {
   body.appendChild(list);
 }
 
+// ------------------------------------------------------------- checklists
+
+// A ```checklist fence turns its body lines into a tickable list; the checked
+// state persists per message, like the widget view state does.
+function checklistSpec(b) {
+  if ((b.lang || "").toLowerCase() !== "checklist") return null;
+  const items = (b.code || "")
+    .split("\n")
+    .map((l) => l.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").trim())
+    .filter((l) => l);
+  if (!items.length) return null;
+  return { items: items.slice(0, 40) };
+}
+
+const checklistWidgets = new Map();
+
+function createChecklistWidget(m, items) {
+  const el = document.createElement("div");
+  el.className = "check-widget";
+  const head = document.createElement("div");
+  head.className = "check-head";
+  const title = document.createElement("span");
+  title.className = "check-title";
+  title.textContent = "Checklist";
+  const clear = document.createElement("button");
+  clear.type = "button";
+  clear.className = "check-clear";
+  head.append(title, clear);
+  const list = document.createElement("div");
+  list.className = "check-list";
+  el.append(head, list);
+
+  const w = { el, msg: m };
+  if (!Array.isArray(m.checkState) || m.checkState.length !== items.length) {
+    m.checkState = items.map(() => false);
+  }
+  const render = () => {
+    list.innerHTML = "";
+    items.forEach((item, i) => {
+      const row = document.createElement("label");
+      row.className = "check-row" + (m.checkState[i] ? " done" : "");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = !!m.checkState[i];
+      cb.addEventListener("change", () => {
+        m.checkState[i] = cb.checked;
+        persist();
+        render();
+      });
+      const span = document.createElement("span");
+      span.textContent = item;
+      row.append(cb, span);
+      list.appendChild(row);
+    });
+    const any = m.checkState.some(Boolean);
+    clear.textContent = any ? "clear checked" : "nothing checked";
+    clear.disabled = !any;
+  };
+  clear.addEventListener("click", () => {
+    m.checkState = items.map(() => false);
+    persist();
+    render();
+  });
+  render();
+  return w;
+}
+
+function mountChecklists(root, m) {
+  if (!root) return;
+  for (const embed of root.querySelectorAll(".checklist-embed")) {
+    const items = (embed.dataset.items || "").split("\n").filter(Boolean);
+    if (!items.length) continue;
+    const key = msgUid(m) + ":check";
+    let w = checklistWidgets.get(key);
+    if (!w) {
+      w = createChecklistWidget(m, items);
+      checklistWidgets.set(key, w);
+    }
+    w.msg = m;
+    embed.replaceWith(w.el);
+  }
+}
+
+// ---------------------------------------------------------------- mermaid
+
+// Diagram fences render through mermaid (loaded from a CDN in index.html).
+// Renders are cached per source so streaming re-renders do not re-parse on
+// every tick; applyTheme bumps the stamp and clears the cache so diagrams
+// pick up the new colors.
+const mermaidCache = new Map();
+let mermaidStamp = 0;
+
+function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+// Mermaid's color parser only understands hex/rgb/hsl, while the app themes
+// with oklch; convert oklch(l c h [alpha]) to hex by hand so initialize()
+// does not throw on every theme variable.
+function oklchToHex(input) {
+  const m = /^oklch\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.%]+))?\s*\)$/.exec(input || "");
+  if (!m) return input;
+  const L = parseFloat(m[1]);
+  const C = parseFloat(m[2]);
+  const H = parseFloat(m[3]);
+  const alpha = m[4] ? (m[4].endsWith("%") ? parseFloat(m[4]) / 100 : parseFloat(m[4])) : 1;
+  const hRad = (H * Math.PI) / 180;
+  const a = C * Math.cos(hRad);
+  const b = C * Math.sin(hRad);
+  const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+  const l3 = l_ * l_ * l_;
+  const m3 = m_ * m_ * m_;
+  const s3 = s_ * s_ * s_;
+  const lin = [
+    4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3,
+    -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3,
+    -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3,
+  ];
+  const gamma = (v) => {
+    v = Math.min(1, Math.max(0, v));
+    return v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
+  };
+  const byte = (v) => Math.round(gamma(v) * 255).toString(16).padStart(2, "0");
+  const hex = "#" + byte(lin[0]) + byte(lin[1]) + byte(lin[2]);
+  return alpha < 1 ? hex + byte(alpha) : hex;
+}
+
+function mermaidColor(name) {
+  return oklchToHex(cssVar(name));
+}
+
+function mermaidTheme() {
+  if (!window.mermaid) return;
+  try {
+    window.mermaid.initialize({
+      startOnLoad: false,
+      theme: "base",
+      themeVariables: {
+        background: mermaidColor("--surface"),
+        primaryColor: mermaidColor("--surface"),
+        primaryBorderColor: mermaidColor("--hairline"),
+        primaryTextColor: mermaidColor("--text"),
+        secondaryColor: mermaidColor("--code-bg"),
+        tertiaryColor: mermaidColor("--code-bg"),
+        lineColor: mermaidColor("--accent"),
+        textColor: mermaidColor("--text"),
+      },
+    });
+  } catch (_e) {
+    // an unparseable theme variable must not kill init(): fall back to a
+    // stock dark theme and keep the diagram working
+    window.mermaid.initialize({ startOnLoad: false, theme: "dark" });
+  }
+}
+
+function mountMermaid(root) {
+  if (!root || !window.mermaid) return;
+  for (const el of root.querySelectorAll(".mermaid-embed")) {
+    const code = el.dataset.code || el.textContent;
+    if (el.dataset.mermaid === String(mermaidStamp)) continue;
+    const cached = mermaidCache.get(code);
+    if (cached) {
+      el.innerHTML = cached;
+    } else {
+      el.textContent = code;
+      try {
+        const p = window.mermaid.run({ nodes: [el] });
+        if (p && p.then) {
+          p.then(() => mermaidCache.set(code, el.innerHTML)).catch(() => {});
+        } else {
+          mermaidCache.set(code, el.innerHTML);
+        }
+      } catch (e) {
+        // keep the source text as a readable fallback
+      }
+    }
+    el.dataset.mermaid = String(mermaidStamp);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Batch widgets: world clock, recipes, wiki knowledge card, media search.
+// Same fence-driven pattern as the product widget: codeBlock emits an embed
+// div and the mount pass swaps it for a live widget.
+// ---------------------------------------------------------------------------
+
+function mountBatchEmbeds(root, m) {
+  mountClockEmbeds(root, m);
+  mountRecipeEmbeds(root, m);
+  mountWikiEmbeds(root, m);
+  mountMediaEmbeds(root, m);
+}
+
+// --- world clock -----------------------------------------------------------
+
+const clockWidgets = new Map(); // message uid + ":clock:" + places -> widget
+
+// Parses a ```clock fence: the first line is a comma-separated place list.
+function clockSpec(b) {
+  if ((b.lang || "").toLowerCase() !== "clock") return null;
+  const line = (b.code || "").trim().split("\n")[0].trim();
+  if (!line || line.length > 120) return null;
+  return { places: line };
+}
+
+function mountClockEmbeds(root, m) {
+  if (!root) return;
+  for (const embed of root.querySelectorAll(".clock-embed")) {
+    const places = embed.dataset.places || "";
+    if (!places) continue;
+    const key = msgUid(m) + ":clock:" + places.toLowerCase();
+    let w = clockWidgets.get(key);
+    if (w) {
+      embed.replaceWith(w.el);
+      continue;
+    }
+    w = createClockWidget(places);
+    clockWidgets.set(key, w);
+    embed.replaceWith(w.el);
+  }
+}
+
+function createClockWidget(places) {
+  const w = { places, data: null, timer: 0 };
+  const el = document.createElement("div");
+  el.className = "clock-widget";
+  const head = document.createElement("div");
+  head.className = "clock-head";
+  const iconEl = document.createElement("span");
+  iconEl.className = "clock-icon";
+  iconEl.textContent = "🕒";
+  const titleEl = document.createElement("span");
+  titleEl.className = "clock-title";
+  titleEl.textContent = "World clock";
+  head.append(iconEl, titleEl);
+  const body = document.createElement("div");
+  body.className = "clock-body";
+  body.innerHTML = '<div class="clock-loading">loading clocks…</div>';
+  el.append(head, body);
+  w.el = el;
+  w.body = body;
+  fetch("/api/clock?places=" + encodeURIComponent(places))
+    .then((res) => {
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return res.json();
+    })
+    .then((data) => {
+      w.data = data;
+      renderClock(w);
+    })
+    .catch((err) => {
+      body.innerHTML = '<div class="clock-err">' + esc(err.message || String(err)) + "</div>";
+    });
+  return w;
+}
+
+function renderClock(w) {
+  if (w.timer) clearInterval(w.timer);
+  w.body.innerHTML = "";
+  const places = (w.data && w.data.places) || [];
+  if (!places.length) {
+    w.body.innerHTML = '<div class="clock-err">no zones resolved</div>';
+    return;
+  }
+  for (const p of places) {
+    const row = document.createElement("div");
+    row.className = "clock-row";
+    const iconEl = document.createElement("span");
+    iconEl.className = "clock-day";
+    iconEl.textContent = p.day ? "☀️" : "🌙";
+    const labelEl = document.createElement("span");
+    labelEl.className = "clock-label";
+    labelEl.textContent = p.label + (p.country ? ", " + p.country : "") + " · " + p.timezone;
+    const timeEl = document.createElement("span");
+    timeEl.className = "clock-time";
+    row.append(iconEl, labelEl, timeEl);
+    w.body.appendChild(row);
+    p.el = timeEl;
+  }
+  const tick = () => {
+    const now = new Date();
+    for (const p of places) {
+      if (!p.el) continue;
+      try {
+        p.el.textContent = new Intl.DateTimeFormat(undefined, {
+          hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: p.timezone,
+        }).format(now);
+      } catch (_e) {
+        p.el.textContent = "";
+      }
+    }
+  };
+  tick();
+  w.timer = setInterval(tick, 1000);
+}
+
+// --- recipes ---------------------------------------------------------------
+
+const recipeWidgets = new Map(); // message uid + ":recipe:" + query -> widget
+
+// Parses a ```recipe fence: the first line is the recipe query.
+function recipeSpec(b) {
+  if ((b.lang || "").toLowerCase() !== "recipe") return null;
+  const line = (b.code || "").trim().split("\n")[0].trim();
+  if (!line || line.length > 80) return null;
+  return { query: line };
+}
+
+function mountRecipeEmbeds(root, m) {
+  if (!root) return;
+  for (const embed of root.querySelectorAll(".recipe-embed")) {
+    const query = embed.dataset.query || "";
+    if (!query) continue;
+    const key = msgUid(m) + ":recipe:" + query.toLowerCase();
+    let w = recipeWidgets.get(key);
+    if (w) {
+      embed.replaceWith(w.el);
+      continue;
+    }
+    w = createRecipeWidget(query, m);
+    recipeWidgets.set(key, w);
+    embed.replaceWith(w.el);
+  }
+}
+
+function createRecipeWidget(query, msg) {
+  const w = { query, msg, data: null, detail: null, detailId: "", loadId: 0 };
+  const el = document.createElement("div");
+  el.className = "recipe-widget";
+  const head = document.createElement("div");
+  head.className = "recipe-head";
+  const iconEl = document.createElement("span");
+  iconEl.className = "recipe-icon";
+  iconEl.textContent = "🍳";
+  const queryEl = document.createElement("span");
+  queryEl.className = "recipe-query";
+  queryEl.textContent = query;
+  const countEl = document.createElement("span");
+  countEl.className = "recipe-count";
+  head.append(iconEl, queryEl, countEl);
+  const body = document.createElement("div");
+  body.className = "recipe-body";
+  body.innerHTML = '<div class="recipe-loading">searching recipes…</div>';
+  body.addEventListener("click", (ev) => {
+    const back = ev.target.closest(".recipe-back");
+    if (back) {
+      w.detail = null;
+      w.detailId = "";
+      renderRecipeBody(w);
+      return;
+    }
+    const card = ev.target.closest("[data-meal]");
+    if (card && card.dataset.meal) {
+      w.detailId = card.dataset.meal;
+      renderRecipeBody(w);
+      recipeLoadDetail(w);
+    }
+  });
+  el.append(head, body);
+  w.el = el;
+  w.head = { count: countEl };
+  w.body = body;
+  recipeLoad(w);
+  return w;
+}
+
+async function recipeLoad(w) {
+  const id = ++w.loadId;
+  try {
+    const res = await fetch("/api/recipe?q=" + encodeURIComponent(w.query));
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    if (id !== w.loadId) return;
+    w.data = data;
+  } catch (err) {
+    if (id !== w.loadId) return;
+    w.data = null;
+    w.err = err.message || String(err);
+  }
+  renderRecipeBody(w);
+}
+
+async function recipeLoadDetail(w) {
+  const id = ++w.loadId;
+  try {
+    const res = await fetch("/api/recipe?id=" + encodeURIComponent(w.detailId));
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const detail = await res.json();
+    if (id !== w.loadId) return;
+    w.detail = detail;
+  } catch (err) {
+    if (id !== w.loadId) return;
+    w.detail = null;
+    w.err = err.message || String(err);
+  }
+  renderRecipeBody(w);
+}
+
+function renderRecipeBody(w) {
+  w.body.innerHTML = "";
+  if (w.detail) {
+    const d = w.detail;
+    const card = document.createElement("div");
+    card.className = "recipe-detail";
+    const bar = document.createElement("div");
+    bar.className = "recipe-detail-bar";
+    const back = document.createElement("button");
+    back.type = "button";
+    back.className = "recipe-back";
+    back.textContent = "← back";
+    const title = document.createElement("span");
+    title.className = "recipe-detail-title";
+    title.textContent = d.title || "";
+    bar.append(back, title);
+    card.appendChild(bar);
+    if (d.thumb) {
+      const img = document.createElement("img");
+      img.className = "recipe-thumb";
+      img.src = d.thumb;
+      img.alt = d.title || "";
+      img.loading = "lazy";
+      card.appendChild(img);
+    }
+    if (d.ingredients && d.ingredients.length) {
+      const ing = document.createElement("ul");
+      ing.className = "recipe-ing";
+      for (const it of d.ingredients) {
+        const li = document.createElement("li");
+        li.textContent = (it.measure ? it.measure + " " : "") + it.name;
+        ing.appendChild(li);
+      }
+      card.appendChild(ing);
+    }
+    const steps = (d.instructions || "").split(/\r?\n+/).map((s) => s.trim()).filter(Boolean);
+    if (steps.length) {
+      const ol = document.createElement("ol");
+      ol.className = "recipe-steps";
+      for (const s of steps) {
+        const li = document.createElement("li");
+        li.textContent = s;
+        ol.appendChild(li);
+      }
+      card.appendChild(ol);
+    }
+    if (d.source) {
+      const a = document.createElement("a");
+      a.className = "recipe-source";
+      a.href = d.source;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.textContent = "source: " + hostOf(d.source);
+      card.appendChild(a);
+    }
+    w.body.appendChild(card);
+    return;
+  }
+  const meals = (w.data && w.data.meals) || [];
+  const web = (w.data && w.data.web) || [];
+  if (w.err) {
+    w.body.innerHTML = '<div class="recipe-err">' + esc(w.err) + "</div>";
+    return;
+  }
+  if (!meals.length) {
+    if (!web.length) {
+      w.body.innerHTML = '<div class="recipe-err">no recipes found</div>';
+      return;
+    }
+    // TheMealDB lacks the dish: show web recipe links instead of cards.
+    w.head.count.textContent = web.length + " web recipes";
+    const list = document.createElement("div");
+    list.className = "recipe-links";
+    for (const row of web) {
+      const a = document.createElement("a");
+      a.className = "recipe-link";
+      a.href = row.url;
+      a.target = "_blank";
+      a.rel = "noopener";
+      const t = document.createElement("span");
+      t.className = "recipe-link-title";
+      t.textContent = row.title || row.url;
+      a.appendChild(t);
+      if (row.snippet) {
+        const sn = document.createElement("span");
+        sn.className = "recipe-link-snippet";
+        sn.textContent = row.snippet;
+        a.appendChild(sn);
+      }
+      const host = document.createElement("span");
+      host.className = "recipe-link-host";
+      host.textContent = hostOf(row.url);
+      a.appendChild(host);
+      list.appendChild(a);
+    }
+    w.body.appendChild(list);
+    return;
+  }
+  w.head.count.textContent = meals.length + " recipes";
+  const grid = document.createElement("div");
+  grid.className = "recipe-grid";
+  for (const meal of meals) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "recipe-card";
+    card.dataset.meal = meal.mealID || "";
+    if (meal.thumb) {
+      const img = document.createElement("img");
+      img.className = "recipe-card-thumb";
+      img.src = meal.thumb;
+      img.alt = meal.title || "";
+      img.loading = "lazy";
+      card.appendChild(img);
+    }
+    const t = document.createElement("span");
+    t.className = "recipe-card-title";
+    t.textContent = meal.title || "";
+    card.appendChild(t);
+    const meta = document.createElement("span");
+    meta.className = "recipe-card-meta";
+    meta.textContent = [meal.category, meal.area].filter(Boolean).join(" · ");
+    card.appendChild(meta);
+    grid.appendChild(card);
+  }
+  w.body.appendChild(grid);
+}
+
+// --- wiki knowledge card ----------------------------------------------------
+
+const wikiWidgets = new Map(); // message uid + ":wiki:" + query -> widget
+
+// Parses a ```wiki fence: the first line is the article title.
+function wikiSpec(b) {
+  if ((b.lang || "").toLowerCase() !== "wiki") return null;
+  const line = (b.code || "").trim().split("\n")[0].trim();
+  if (!line || line.length > 80) return null;
+  return { query: line };
+}
+
+function mountWikiEmbeds(root, m) {
+  if (!root) return;
+  for (const embed of root.querySelectorAll(".wiki-embed")) {
+    const query = embed.dataset.query || "";
+    if (!query) continue;
+    const key = msgUid(m) + ":wiki:" + query.toLowerCase();
+    let w = wikiWidgets.get(key);
+    if (w) {
+      embed.replaceWith(w.el);
+      continue;
+    }
+    w = createWikiWidget(query);
+    wikiWidgets.set(key, w);
+    embed.replaceWith(w.el);
+  }
+}
+
+function createWikiWidget(query) {
+  const w = { query };
+  const el = document.createElement("div");
+  el.className = "wiki-widget";
+  const head = document.createElement("div");
+  head.className = "wiki-head";
+  const iconEl = document.createElement("span");
+  iconEl.className = "wiki-icon";
+  iconEl.textContent = "📖";
+  const titleEl = document.createElement("span");
+  titleEl.className = "wiki-title";
+  titleEl.textContent = query;
+  head.append(iconEl, titleEl);
+  const body = document.createElement("div");
+  body.className = "wiki-body";
+  body.innerHTML = '<div class="wiki-loading">looking up the article…</div>';
+  el.append(head, body);
+  w.el = el;
+  w.body = body;
+  fetch("/api/wiki?q=" + encodeURIComponent(query))
+    .then((res) => {
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return res.json();
+    })
+    .then((data) => {
+      body.innerHTML = "";
+      if (data.thumb) {
+        const img = document.createElement("img");
+        img.className = "wiki-thumb";
+        img.src = data.thumb;
+        img.alt = data.title || query;
+        img.loading = "lazy";
+        body.appendChild(img);
+      }
+      const h = document.createElement("div");
+      h.className = "wiki-article";
+      h.textContent = data.title || query;
+      body.appendChild(h);
+      const ex = document.createElement("p");
+      ex.className = "wiki-extract";
+      ex.textContent = data.extract || "";
+      body.appendChild(ex);
+      if (data.url) {
+        const a = document.createElement("a");
+        a.className = "wiki-link";
+        a.href = data.url;
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.textContent = "Read more on Wikipedia";
+        body.appendChild(a);
+      }
+    })
+    .catch((err) => {
+      body.innerHTML = '<div class="wiki-err">' + esc(err.message || String(err)) + "</div>";
+    });
+  return w;
+}
+
+// --- media (books + series) -------------------------------------------------
+
+const MEDIA_VIEWS = [["books", "Books"], ["series", "Series"]];
+
+const mediaWidgets = new Map(); // message uid + ":media:" + query -> widget
+
+// Parses a ```media fence: the first line is the media query.
+function mediaSpec(b) {
+  if ((b.lang || "").toLowerCase() !== "media") return null;
+  const line = (b.code || "").trim().split("\n")[0].trim();
+  if (!line || line.length > 80) return null;
+  return { query: line };
+}
+
+function mountMediaEmbeds(root, m) {
+  if (!root) return;
+  for (const embed of root.querySelectorAll(".media-embed")) {
+    const query = embed.dataset.query || "";
+    if (!query) continue;
+    const key = msgUid(m) + ":media:" + query.toLowerCase();
+    let w = mediaWidgets.get(key);
+    if (w) {
+      embed.replaceWith(w.el);
+      continue;
+    }
+    w = createMediaWidget(query, m);
+    mediaWidgets.set(key, w);
+    embed.replaceWith(w.el);
+  }
+}
+
+function mediaSaveView(w) {
+  if (w.msg) {
+    w.msg.mediaViews = w.msg.mediaViews || {};
+    w.msg.mediaViews[w.query] = w.view;
+    persist();
+  }
+}
+
+function createMediaWidget(query, msg) {
+  const saved = (msg && msg.mediaViews && msg.mediaViews[query]) || "";
+  const w = {
+    query, msg,
+    view: MEDIA_VIEWS.some(([v]) => v === saved) ? saved : "books",
+    data: null, loadId: 0, err: "",
+  };
+  const el = document.createElement("div");
+  el.className = "media-widget";
+  const head = document.createElement("div");
+  head.className = "media-head";
+  const iconEl = document.createElement("span");
+  iconEl.className = "media-icon";
+  iconEl.textContent = "🎬";
+  const queryEl = document.createElement("span");
+  queryEl.className = "media-query";
+  queryEl.textContent = query;
+  const countEl = document.createElement("span");
+  countEl.className = "media-count";
+  head.append(iconEl, queryEl, countEl);
+  const bar = document.createElement("div");
+  bar.className = "media-bar";
+  const views = document.createElement("div");
+  views.className = "media-views";
+  for (const [val, label] of MEDIA_VIEWS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "media-view";
+    b.textContent = label;
+    b.dataset.view = val;
+    b.addEventListener("click", () => {
+      if (w.view === val) return;
+      w.view = val;
+      mediaSaveView(w);
+      renderMediaBody(w);
+    });
+    views.appendChild(b);
+  }
+  bar.appendChild(views);
+  const body = document.createElement("div");
+  body.className = "media-body";
+  body.innerHTML = '<div class="media-loading">searching books and series…</div>';
+  el.append(head, bar, body);
+  w.el = el;
+  w.head = { count: countEl };
+  w.body = body;
+  mediaLoad(w);
+  return w;
+}
+
+async function mediaLoad(w) {
+  const id = ++w.loadId;
+  w.err = "";
+  try {
+    const res = await fetch("/api/media?q=" + encodeURIComponent(w.query));
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    if (id !== w.loadId) return;
+    w.data = data;
+  } catch (err) {
+    if (id !== w.loadId) return;
+    w.err = err.message || String(err);
+  }
+  renderMediaBody(w);
+}
+
+function renderMediaBody(w) {
+  w.body.innerHTML = "";
+  if (w.err) {
+    w.body.innerHTML = '<div class="media-err">' + esc(w.err) + "</div>";
+    return;
+  }
+  const books = (w.data && w.data.books) || [];
+  const shows = (w.data && w.data.shows) || [];
+  if (!books.length && !shows.length) {
+    w.body.innerHTML = '<div class="media-err">nothing found</div>';
+    return;
+  }
+  const rows = w.view === "books" ? books : shows;
+  w.head.count.textContent = books.length + " books · " + shows.length + " series";
+  const list = document.createElement("div");
+  list.className = "media-list";
+  for (const row of rows) {
+    const a = document.createElement("a");
+    a.className = "media-row";
+    a.href = row.url || "#";
+    a.target = "_blank";
+    a.rel = "noopener";
+    const img = row.url ? (w.view === "books" ? row.cover : row.image) : "";
+    if (img) {
+      const im = document.createElement("img");
+      im.className = "media-thumb";
+      im.src = img;
+      im.alt = "";
+      im.loading = "lazy";
+      a.appendChild(im);
+    }
+    const col = document.createElement("span");
+    col.className = "media-col";
+    const t = document.createElement("span");
+    t.className = "media-title";
+    t.textContent = row.title || "";
+    col.appendChild(t);
+    const meta = document.createElement("span");
+    meta.className = "media-meta";
+    if (w.view === "books") {
+      const authors = (row.authors || []).join(", ");
+      const bits = [authors, row.year ? String(row.year) : "", row.rating ? "★ " + row.rating.toFixed(1) : ""].filter(Boolean);
+      meta.textContent = bits.join(" · ");
+    } else {
+      const bits = [(row.genres || []).join(", "), row.language || ""].filter(Boolean);
+      meta.textContent = bits.join(" · ");
+    }
+    col.appendChild(meta);
+    a.appendChild(col);
+    list.appendChild(a);
+  }
+  w.body.appendChild(list);
+}
+
 function buildThoughts(m, reasoning) {
   const det = document.createElement("details");
   det.className = "thoughts";
@@ -2891,6 +3705,9 @@ function renderChat() {
     mountStockEmbeds(content, m);
     mountWeatherEmbeds(content, m);
     mountProductEmbeds(content, m);
+    mountMermaid(content);
+    mountChecklists(content, m);
+    mountBatchEmbeds(content, m);
 
     if (m.role === "user") {
       // user messages: plain right-aligned text, no bubble, no label
@@ -3037,6 +3854,9 @@ function renderStreamingMsg() {
   mountStockEmbeds(art.querySelector(".content"), msg);
   mountWeatherEmbeds(art.querySelector(".content"), msg);
   mountProductEmbeds(art.querySelector(".content"), msg);
+  mountMermaid(art.querySelector(".content"));
+  mountChecklists(art.querySelector(".content"), msg);
+  mountBatchEmbeds(art.querySelector(".content"), msg);
 
   const copyBtn = art.querySelector(".copy-msg");
   if (copyBtn) copyBtn.dataset.text = view.content;
@@ -3582,6 +4402,11 @@ function applyTheme() {
   for (const w of weatherWidgets.values()) {
     w.redraw();
   }
+  // mermaid reads the theme vars at render time; re-render every diagram
+  mermaidStamp++;
+  mermaidCache.clear();
+  mermaidTheme();
+  mountMermaid($("#chat"));
 }
 
 $("#send").addEventListener("click", () => {
@@ -3909,6 +4734,14 @@ document.addEventListener("keydown", (e) => {
 // image attachments: file picker, paste and drag & drop
 $("#attach").addEventListener("click", () => $("#attach-file").click());
 $("#attach-file").addEventListener("change", (e) => {
+  addFiles(e.target.files);
+  e.target.value = "";
+});
+
+// "take photo" opens the camera directly on phones; the plain picker only
+// offers files that were already taken.
+$("#attach-cam").addEventListener("click", () => $("#attach-cam-file").click());
+$("#attach-cam-file").addEventListener("change", (e) => {
   addFiles(e.target.files);
   e.target.value = "";
 });

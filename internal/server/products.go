@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"encoding/json"
@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/felixls/webai/config"
 )
 
 // Product search: one web search per shop plus review and YouTube video
@@ -27,10 +29,8 @@ var (
 	productCache   = map[string]productCacheEntry{}
 )
 
+// productTTL is the shop-search cache lifetime.
 const productTTL = 10 * time.Minute
-
-// defaultProductShops is the fallback shop list for WEBAI_PRODUCT_SHOPS.
-const defaultProductShops = "amazon.de,amazon.it,ebay.ie,idealo.eu"
 
 const (
 	productShopTimeout = 8 * time.Second
@@ -49,9 +49,9 @@ type productRow struct {
 // productShops parses the configured shop list, falling back to the default
 // when it is empty.
 func (s *server) productShops() []string {
-	list := strings.TrimSpace(s.cfg.productShops)
+	list := strings.TrimSpace(s.cfg.ProductShops)
 	if list == "" {
-		list = defaultProductShops
+		list = config.DefaultProductShops
 	}
 	var shops []string
 	seen := map[string]bool{}
@@ -67,7 +67,7 @@ func (s *server) productShops() []string {
 		}
 	}
 	if len(shops) == 0 {
-		shops = strings.Split(defaultProductShops, ",")
+		shops = strings.Split(config.DefaultProductShops, ",")
 	}
 	return shops
 }

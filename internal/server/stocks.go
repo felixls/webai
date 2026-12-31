@@ -1,4 +1,4 @@
-package main
+package server
 
 // Yahoo Finance backed stock data: the stock_chart tool feeds the model a
 // compact quote/summary, and GET /api/stock feeds the browser chart widget
@@ -14,11 +14,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/felixls/webai/config"
 )
 
 const (
-	defaultYahooBase = "https://query1.finance.yahoo.com"
-	yahooUserAgent   = "Mozilla/5.0 (compatible; webai/1.0)"
+	yahooUserAgent = "Mozilla/5.0 (compatible; webai/1.0)"
 	// newsCount is how many headlines ride along with every quote.
 	newsCount = 8
 )
@@ -124,9 +125,9 @@ type yahooNewsResp struct {
 
 // getJSON does one GET against the Yahoo base and decodes the body into v.
 func (s *server) getJSON(r *http.Request, path string, timeout time.Duration, v any) error {
-	base := strings.TrimRight(strings.TrimSpace(s.cfg.yahooURL), "/")
+	base := strings.TrimRight(strings.TrimSpace(s.cfg.YahooURL), "/")
 	if base == "" {
-		base = defaultYahooBase
+		base = config.DefaultYahooURL
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()

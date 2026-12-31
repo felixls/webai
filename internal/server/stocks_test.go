@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"encoding/json"
@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/felixls/webai/config"
 )
 
 // fakeYahoo serves canned chart and news payloads, recording the paths it
@@ -52,8 +54,8 @@ func TestStockHandler(t *testing.T) {
 	var paths []string
 	yahoo := fakeYahoo(t, &paths)
 	defer yahoo.Close()
-	srv := &server{cfg: config{yahooURL: yahoo.URL}, client: newHTTPClient()}
-	mux := srv.mux(os.DirFS("web"))
+	srv := &server{cfg: config.Config{YahooURL: yahoo.URL}, client: newHTTPClient()}
+	mux := srv.mux(os.DirFS("../../web"))
 
 	// missing ticker
 	rr := httptest.NewRequest("GET", "/api/stock", nil)
@@ -107,7 +109,7 @@ func TestStockHandler(t *testing.T) {
 func TestStockTool(t *testing.T) {
 	yahoo := fakeYahoo(t, new([]string))
 	defer yahoo.Close()
-	srv := &server{cfg: config{yahooURL: yahoo.URL}, client: newHTTPClient()}
+	srv := &server{cfg: config.Config{YahooURL: yahoo.URL}, client: newHTTPClient()}
 
 	out := srv.runTool(httptest.NewRequest("GET", "/", nil), "stock_chart", map[string]any{"ticker": "msft"})
 	if !strings.Contains(out, "MSFT") || !strings.Contains(out, "Microsoft") {

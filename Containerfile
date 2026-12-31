@@ -1,7 +1,11 @@
 FROM golang:1.27-alpine AS build
 WORKDIR /src
-COPY go.mod *.go ./
-COPY web ./web
+COPY go.mod ./
+COPY main.go ./
+COPY cmd ./cmd/
+COPY config ./config/
+COPY internal ./internal/
+COPY web ./web/
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o webai .
 
 FROM alpine:3.23
