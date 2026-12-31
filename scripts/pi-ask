@@ -12,19 +12,23 @@ set -eu
 req=$(cat)
 
 # Messages carry either a plain string or OpenAI content parts (text plus
-# image_url); the text parts are joined into the prompt.
-prompt=$(printf '%s' "$req" | jq -r '
-  [ .messages[]
-    | if (.content | type) == "string" then .content
-      else ([.content[]? | select(.type == "text") | .text] | join("\n"))
-      end
-  ] | join("\n\n")')
+# image_url); the text parts are joined into the prompt. System messages are
+# handed to pi as its real system prompt (--append-system-prompt) instead of
+# being folded into the transcript, so UI conventions there carry weight.
+text_of='if (.content | type) == "string" then .content
+  else ([.content[]? | select(.type == "text") | .text] | join("\n"))
+  end'
+
+sys=$(printf '%s' "$req" | jq -r "[.messages[] | select(.role == \"system\") | $text_of] | join(\"\n\n\")")
+prompt=$(printf '%s' "$req" | jq -r "[.messages[] | select(.role != \"system\") | $text_of] | join(\"\n\n\")")
 
 model=$(printf '%s' "$req" | jq -r '.model // ""')
+set --
+if [ -n "$sys" ]; then
+	set -- --append-system-prompt "$sys"
+fi
 if [ -n "$model" ] && [ "$model" != "harness" ]; then
-	set -- --model "$model"
-else
-	set --
+	set -- "$@" --model "$model"
 fi
 
 # The prompt travels on stdin, not on argv: a long conversation can exceed

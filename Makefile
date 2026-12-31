@@ -42,3 +42,7 @@ fmt: ## Apply the golangci-lint formatters (gci, gofmt, gofumpt, goimports)
 tidy: ## Run go mod tidy
 	go mod tidy
 
+.PHONY: js
+js: ## Syntax-check the browser JavaScript
+	node --check web/app.js
+

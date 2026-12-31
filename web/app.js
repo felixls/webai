@@ -123,7 +123,7 @@ function msgUid(msg) {
 function speakableText(md) {
   let s = md;
   s = s.replace(/```([^\n`]*)\n?([\s\S]*?)(?:```|$)/g, (_m, lang, body) =>
-    isSvgCode(body, lang) || (lang || "").toLowerCase() === "stock-chart" || (lang || "").toLowerCase() === "weather" ? "\n" : "\n" + body + "\n"
+    isSvgCode(body, lang) || (lang || "").toLowerCase() === "stock-chart" || (lang || "").toLowerCase() === "weather" || (lang || "").toLowerCase() === "product" ? "\n" : "\n" + body + "\n"
   );
   s = s.replace(/`([^`]+)`/g, "$1");
   s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
@@ -1074,6 +1074,11 @@ function codeBlock(b) {
     // a weather fence renders the interactive forecast widget instead of code
     return '<div class="weather-embed" data-place="' + esc(wspec.place) + '"></div>';
   }
+  const pspec = productSpec(b);
+  if (pspec) {
+    // a product fence renders the interactive product search widget
+    return '<div class="product-embed" data-query="' + esc(pspec.query) + '"></div>';
+  }
   const svg = isSvgCode(b.code, b.lang);
   const open = svg && !closedPreviews.has(b.code);
   let html =
@@ -1110,6 +1115,13 @@ function codeBlock(b) {
 
 function renderMarkdown(src) {
   const blocks = [];
+  // Tolerate harness models that write the widget fences without the
+  // backticks: a bare info line ("product") followed by a single query line
+  // becomes a proper fence before the real extraction runs.
+  src = src.replace(
+    /(^|\n)(stock-chart|weather|product)\n([^\n]{1,80})\n/g,
+    (_m, pre, lang, line) => pre + "```" + lang + "\n" + line + "\n```\n",
+  );
   src = src.replace(/```([^\n`]*)\n?([\s\S]*?)(?:\n?```|$)/g, (_, lang, code) => {
     blocks.push({ lang: lang.trim(), code: code.replace(/\n$/, "") });
     return "\u0000B" + (blocks.length - 1) + "\u0000";
@@ -1303,6 +1315,7 @@ function toolActivity(m) {
       a.name === "web_fetch" ? "fetch" :
       a.name === "stock_chart" ? "chart" :
       a.name === "weather_forecast" ? "weather" :
+      a.name === "product_search" ? "products" :
       a.name;
 
     const detail = document.createElement("span");
@@ -2476,6 +2489,288 @@ function drawWeather(w) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Product search widget: shops, reviews and YouTube video reviews behind a
+// ```product fence, fed by GET /api/product (agent-search per-shop queries).
+// ---------------------------------------------------------------------------
+
+const PRODUCT_VIEWS = [["shops", "Shops"], ["reviews", "Reviews"], ["videos", "Videos"]];
+
+const productWidgets = new Map(); // message uid + ":" + query -> widget
+
+// Parses a ```product fence: the first line is the product query.
+function productSpec(b) {
+  if ((b.lang || "").toLowerCase() !== "product") return null;
+  const line = (b.code || "").trim().split("\n")[0].trim();
+  if (!line || line.length > 80) return null;
+  return { query: line };
+}
+
+// Queries already covered by a fence in the answer; the activity fallback
+// must not render a second widget for them.
+function productFenceQueries(content) {
+  const set = new Set();
+  const re = /```product[^\n]*\n([\s\S]*?)(?:```|$)/gi;
+  let m;
+  while ((m = re.exec(content || ""))) {
+    const q = (m[1] || "").trim().split("\n")[0].trim();
+    if (q) set.add(q.toLowerCase());
+  }
+  return set;
+}
+
+// Mounts the widgets for every product fence inside root. Cached widgets
+// are moved, not rebuilt, so an open widget survives re-renders.
+function mountProductEmbeds(root, m) {
+  if (!root) return;
+  for (const embed of root.querySelectorAll(".product-embed")) {
+    const query = embed.dataset.query || "";
+    if (!query) continue;
+    const key = msgUid(m) + ":" + query;
+    let w = productWidgets.get(key);
+    if (!w) {
+      w = createProductWidget(query, m);
+      productWidgets.set(key, w);
+    }
+    w.msg = m;
+    embed.replaceWith(w.el);
+  }
+}
+
+// Fallback trigger: a product_search tool call whose query is not already
+// fenced in the answer. Used once its result arrived.
+function productActivity(m) {
+  if (!m.activity) return null;
+  const fenced = productFenceQueries(messageView(m).content);
+  for (const a of m.activity) {
+    if (a.name === "product_search" && a.args && a.args.query && a.result) {
+      const q = String(a.args.query).toLowerCase();
+      if (!fenced.has(q)) return a;
+    }
+  }
+  return null;
+}
+
+function productWidgetFor(m) {
+  const a = productActivity(m);
+  if (!a) return null;
+  const query = String(a.args.query);
+  const key = msgUid(m) + ":" + query;
+  let w = productWidgets.get(key);
+  if (!w) {
+    w = createProductWidget(query, m);
+    productWidgets.set(key, w);
+  }
+  return w.el;
+}
+
+function productSaveView(w) {
+  if (w.msg) {
+    w.msg.productViews = w.msg.productViews || {};
+    w.msg.productViews[w.query] = w.view;
+    persist();
+  }
+}
+
+// YouTube thumbnail for a watch/shorts/share URL, empty when unparseable.
+function youtubeThumb(url) {
+  const m = /(?:v=|youtu\.be\/|\/shorts\/)([\w-]{6,})/.exec(url || "");
+  return m ? "https://img.youtube.com/vi/" + m[1] + "/mqdefault.jpg" : "";
+}
+
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch (_e) {
+    return "";
+  }
+}
+
+function createProductWidget(query, msg) {
+  const saved = (msg && msg.productViews && msg.productViews[query]) || "";
+  const w = {
+    query, msg,
+    view: PRODUCT_VIEWS.some(([v]) => v === saved) ? saved : "shops",
+    data: null, loadId: 0, err: "",
+  };
+
+  const el = document.createElement("div");
+  el.className = "product-widget";
+
+  const head = document.createElement("div");
+  head.className = "product-head";
+  const iconEl = document.createElement("span");
+  iconEl.className = "product-icon";
+  iconEl.textContent = "🛍️";
+  const queryEl = document.createElement("span");
+  queryEl.className = "product-query";
+  queryEl.textContent = query;
+  const countEl = document.createElement("span");
+  countEl.className = "product-count";
+  head.append(iconEl, queryEl, countEl);
+
+  const bar = document.createElement("div");
+  bar.className = "product-bar";
+  const views = document.createElement("div");
+  views.className = "product-views";
+  for (const [val, label] of PRODUCT_VIEWS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "product-view";
+    b.textContent = label;
+    b.dataset.view = val;
+    b.addEventListener("click", () => {
+      if (w.view === val) return;
+      w.view = val;
+      productSaveView(w);
+      renderProductBody(w);
+    });
+    views.appendChild(b);
+  }
+  bar.appendChild(views);
+
+  const body = document.createElement("div");
+  body.className = "product-body";
+
+  el.append(head, bar, body);
+  w.el = el;
+  w.head = { query: queryEl, count: countEl };
+  w.body = body;
+
+  productLoad(w);
+  return w;
+}
+
+async function productLoad(w) {
+  const id = ++w.loadId;
+  w.err = "";
+  try {
+    const res = await fetch("/api/product?q=" + encodeURIComponent(w.query));
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    if (id !== w.loadId) return;
+    w.data = data;
+  } catch (err) {
+    if (id !== w.loadId) return;
+    w.err = err.message || String(err);
+  }
+  renderProductBody(w);
+}
+
+function productRowEl(w, row, kind) {
+  const rowEl = document.createElement("div");
+  rowEl.className = "product-row";
+
+  if (kind === "shops") {
+    const badge = document.createElement("span");
+    badge.className = "product-shop";
+    badge.textContent = row.shop || "";
+    rowEl.appendChild(badge);
+  }
+
+  if (kind === "videos") {
+    const thumb = youtubeThumb(row.url);
+    if (thumb) {
+      const img = document.createElement("img");
+      img.className = "product-thumb";
+      img.src = thumb;
+      img.alt = "";
+      img.loading = "lazy";
+      rowEl.appendChild(img);
+    }
+  }
+
+  const link = document.createElement("a");
+  link.className = "product-title";
+  link.href = row.url;
+  link.target = "_blank";
+  link.rel = "noopener";
+  link.textContent = row.title || row.url;
+  rowEl.appendChild(link);
+
+  const snippet = kind === "shops" ? row.snippet : (kind === "reviews" ? row.snippet : "");
+  if (snippet) {
+    const sn = document.createElement("div");
+    sn.className = "product-snippet";
+    sn.textContent = snippet;
+    rowEl.appendChild(sn);
+  }
+  if (kind === "reviews") {
+    const host = document.createElement("span");
+    host.className = "product-host";
+    host.textContent = hostOf(row.url);
+    rowEl.appendChild(host);
+  }
+  return rowEl;
+}
+
+function renderProductBody(w) {
+  const body = w.body;
+  body.innerHTML = "";
+
+  for (const b of w.el.querySelectorAll(".product-view")) {
+    b.classList.toggle("active", b.dataset.view === w.view);
+  }
+
+  if (w.err && !w.data) {
+    const e = document.createElement("div");
+    e.className = "product-err";
+    e.textContent = w.query + ": " + w.err;
+    body.appendChild(e);
+    return;
+  }
+  if (!w.data) {
+    const l = document.createElement("div");
+    l.className = "product-loading";
+    l.textContent = "searching shops for " + w.query + "…";
+    body.appendChild(l);
+    return;
+  }
+
+  const counts = {
+    shops: (w.data.offers || []).length,
+    reviews: (w.data.reviews || []).length,
+    videos: (w.data.videos || []).length,
+  };
+  w.head.count.textContent =
+    counts.shops + " offers · " + counts.reviews + " reviews · " + counts.videos + " videos";
+
+  if (w.view === "shops" && !counts.shops) {
+    // no listings came back: offer a direct link per configured shop
+    for (const shop of w.data.shops || []) {
+      const rowEl = document.createElement("div");
+      rowEl.className = "product-row";
+      const badge = document.createElement("span");
+      badge.className = "product-shop";
+      badge.textContent = shop;
+      const link = document.createElement("a");
+      link.className = "product-title";
+      link.href = "https://" + shop + "/";
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = "open " + shop;
+      rowEl.append(badge, link);
+      body.appendChild(rowEl);
+    }
+    return;
+  }
+
+  const rows = w.view === "shops" ? (w.data.offers || [])
+    : w.view === "reviews" ? (w.data.reviews || [])
+    : (w.data.videos || []);
+  if (!rows.length) {
+    const e = document.createElement("div");
+    e.className = "product-loading";
+    e.textContent = "nothing found in " + w.view + " for " + w.query + "…";
+    body.appendChild(e);
+    return;
+  }
+  const list = document.createElement("div");
+  list.className = "product-list";
+  for (const row of rows) list.appendChild(productRowEl(w, row, w.view));
+  body.appendChild(list);
+}
+
 function buildThoughts(m, reasoning) {
   const det = document.createElement("details");
   det.className = "thoughts";
@@ -2569,6 +2864,12 @@ function renderChat() {
         if (body) art.insertBefore(ww, body);
         else art.append(ww);
       }
+      const pw = productWidgetFor(m);
+      if (pw) {
+        const body = art.querySelector(".msg-body");
+        if (body) art.insertBefore(pw, body);
+        else art.append(pw);
+      }
     }
 
     if (m.role === "user" && m.images && m.images.length) {
@@ -2589,6 +2890,7 @@ function renderChat() {
     content.innerHTML = renderMarkdown(view.content);
     mountStockEmbeds(content, m);
     mountWeatherEmbeds(content, m);
+    mountProductEmbeds(content, m);
 
     if (m.role === "user") {
       // user messages: plain right-aligned text, no bubble, no label
@@ -2715,9 +3017,26 @@ function renderStreamingMsg() {
     wwi.remove();
   }
 
+  // product widget: same lifecycle as the stock and weather widgets
+  let pwi = art.querySelector(":scope > .product-widget");
+  const freshProduct = productWidgetFor(msg);
+  if (freshProduct) {
+    if (pwi !== freshProduct) {
+      if (pwi) pwi.replaceWith(freshProduct);
+      else {
+        const body = art.querySelector(".msg-body");
+        if (body) art.insertBefore(freshProduct, body);
+        else art.append(freshProduct);
+      }
+    }
+  } else if (pwi) {
+    pwi.remove();
+  }
+
   art.querySelector(".content").innerHTML = renderMarkdown(view.content);
   mountStockEmbeds(art.querySelector(".content"), msg);
   mountWeatherEmbeds(art.querySelector(".content"), msg);
+  mountProductEmbeds(art.querySelector(".content"), msg);
 
   const copyBtn = art.querySelector(".copy-msg");
   if (copyBtn) copyBtn.dataset.text = view.content;

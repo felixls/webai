@@ -44,6 +44,7 @@ func (srv *server) mux(web fs.FS) *http.ServeMux {
 	mux.HandleFunc("POST /api/stt", srv.handleSTT)
 	mux.HandleFunc("GET /api/stock", srv.handleStock)
 	mux.HandleFunc("GET /api/weather", srv.handleWeather)
+	mux.HandleFunc("GET /api/product", srv.handleProduct)
 	return mux
 }
 
@@ -61,6 +62,7 @@ type config struct {
 	openMeteoURL string
 	airURL       string
 	swpcURL      string
+	productShops string
 }
 
 func envOr(key, def string) string {
@@ -85,6 +87,7 @@ func main() {
 	flag.StringVar(&cfg.openMeteoURL, "open-meteo", envOr("WEBAI_OPENMETEO_URL", "https://api.open-meteo.com/v1/forecast"), "open-meteo forecast URL used by the weather_forecast tool and /api/weather")
 	flag.StringVar(&cfg.airURL, "air", envOr("WEBAI_AIR_URL", "https://air-quality-api.open-meteo.com/v1/air-quality"), "open-meteo air quality URL used by the weather widget")
 	flag.StringVar(&cfg.swpcURL, "swpc", envOr("WEBAI_SWPC_URL", "https://services.swpc.noaa.gov/products"), "NOAA space weather product base URL used by the weather widget")
+	flag.StringVar(&cfg.productShops, "product-shops", envOr("WEBAI_PRODUCT_SHOPS", defaultProductShops), "comma-separated shop domains searched by the product_search tool and /api/product")
 	flag.Parse()
 
 	srv := &server{cfg: cfg, client: newHTTPClient()}

@@ -80,6 +80,20 @@ func webToolDefs() []map[string]any {
 		{
 			"type": "function",
 			"function": map[string]any{
+				"name":        "product_search",
+				"description": "Search shopping sites (amazon, ebay, idealo, ...), review articles and YouTube video reviews for a product. Returns one offer list per shop plus review and video headlines. Call this whenever the user asks about a product, its price, reviews or comparisons, even if you already know the candidates from memory: the fenced block it enables is what renders the interactive widget. In the answer, place a fenced block whose language is product and whose first line is the product query, e.g. 'product\nmechanical keyboard', and write a short markdown comparison table for the best candidates plus a recommendation.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{"type": "string", "description": "Product name or query, e.g. mechanical keyboard or Sony WH-1000XM5"},
+					},
+					"required": []string{"query"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
 				"name":        "web_fetch",
 				"description": "Fetch a public web page and return its readable content as markdown.",
 				"parameters": map[string]any{
@@ -205,6 +219,8 @@ func (s *server) runTool(r *http.Request, name string, args map[string]any) stri
 		return s.stockTool(r, args)
 	case "weather_forecast":
 		return s.weatherTool(r, args)
+	case "product_search":
+		return s.productTool(r, args)
 	default:
 		return "error: unknown tool " + name
 	}

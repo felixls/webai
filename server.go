@@ -627,10 +627,16 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	for round := 0; ; round++ {
 		if webTools {
 			body["tools"] = webToolDefs()
+			// The engine only sees the fence conventions through the tool
+			// definitions; append the hint as the last message as well, since
+			// trailing instructions land more reliably in the prompt. This is
+			// the path production (k3s) uses, where no harness wrapper runs.
+			body["messages"] = append(append([]any{}, messages...),
+				map[string]any{"role": "system", "content": widgetHint})
 		} else {
 			delete(body, "tools")
+			body["messages"] = messages
 		}
-		body["messages"] = messages
 
 		payload, err := json.Marshal(body)
 		if err != nil {
@@ -733,10 +739,16 @@ type streamResult struct {
 // markdown the harness prints on stdout is re-streamed to the browser as
 // OpenAI SSE delta events. The tool loop and web tools are skipped: the
 // harness runs its own tools.
-// stockChartHint is prepended to harness requests so the command backend,
-// which never sees the tool definitions, still knows how to ask for the
-// interactive chart.
-const stockChartHint = "When an answer shows a stock chart or price data for a ticker, include a fenced block with the language stock-chart and the Yahoo Finance ticker on the first line (optionally followed by an initial range like 1y or 1mo), e.g.:\n\n```stock-chart\nDELL\n```\n\nWhen an answer discusses the weather for a place, include a fenced block with the language weather and the place name on the first line, e.g.:\n\n```weather\nDublin\n```\n\nThe UI replaces those blocks with interactive widgets; place them where the chart or forecast should appear and do not draw the charts yourself."
+// widgetHint is appended to harness requests so the command backend,
+// which never sees the tool definitions, still knows the fence conventions
+// for the interactive widgets. It goes last on purpose: harnesses fold the
+// messages into one prompt and follow trailing instructions more reliably.
+// It lives only in the request payload, so the conversation never shows it.
+const widgetHint = "UI conventions for this chat: the browser replaces fenced blocks with interactive widgets, so follow them strictly.\n" +
+	"- Stock chart or price data for a ticker: fence with language stock-chart, first line the Yahoo Finance ticker (optionally followed by an initial range like 1y or 1mo).\n" +
+	"- Weather for a place: fence with language weather, first line the place name.\n" +
+	"- Product prices, reviews or comparison (even when you answer from your own knowledge): ALWAYS include a fence with language product and the product query on the first line, and write a short markdown comparison table plus a recommendation.\n" +
+	"Examples:\n\n```stock-chart\nDELL\n```\n\n```weather\nDublin\n```\n\n```product\nmechanical keyboard\n```\n\nDo not draw the charts yourself; place the fences where the widget should appear."
 
 func (s *server) handleChatCommand(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
@@ -745,9 +757,10 @@ func (s *server) handleChatCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The harness runs its own tools, so it never sees the web tool
-	// definitions: hand it the stock-chart fence convention instead.
+	// definitions: hand it the fence convention instead, as the last
+	// message so it lands at the end of the harness prompt.
 	messages, _ := body["messages"].([]any)
-	messages = append([]any{map[string]any{"role": "system", "content": stockChartHint}}, messages...)
+	messages = append(messages, map[string]any{"role": "system", "content": widgetHint})
 	payload := map[string]any{"model": body["model"], "messages": messages}
 
 	// The SSE headers are only written once the harness produces its first
