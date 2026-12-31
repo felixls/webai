@@ -306,7 +306,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
   border-radius: 10px;
   background: var(--surface);
   overflow: hidden;
-  max-width: 720px;
 }
 
 .stock-head {
@@ -421,7 +420,6 @@ body.stock-expanded { overflow: hidden; }
   border-radius: 10px;
   background: var(--surface);
   overflow: hidden;
-  max-width: 720px;
 }
 
 .weather-head {
@@ -544,7 +542,6 @@ body.stock-expanded { overflow: hidden; }
 
 .product-widget {
   margin: 2px 0 10px;
-  max-width: 720px;
   border: 1px solid var(--hairline);
   border-radius: 10px;
   background: var(--surface);
