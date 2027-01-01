@@ -488,7 +488,7 @@ function fileToDataUrl(file) {
     fr.onload = () => resolve(fr.result);
     fr.onerror = () => reject(fr.error);
     fr.readAsDataURL(file);
-  }).then((dataUrl) => {
+  }).then(rasterizeSvg).then((dataUrl) => {
     return new Promise((resolve) => {
       const keep = file.size <= 300 * 1024;
       const img = new Image();
@@ -514,6 +514,32 @@ function fileToDataUrl(file) {
       img.onerror = () => resolve(dataUrl);
       img.src = dataUrl;
     });
+  });
+}
+
+// Engines only decode raster images, so inline SVGs (which the browser
+// renders fine in the chat) are drawn to a canvas and sent as PNG instead.
+function rasterizeSvg(dataUrl) {
+  if (!/^data:image\/svg\+xml/.test(dataUrl || "")) return Promise.resolve(dataUrl);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth || 1024;
+      const h = img.naturalHeight || 1024;
+      const scale = Math.min(1, MAX_IMG_DIM / Math.max(w, h));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      try {
+        resolve(canvas.toDataURL("image/png"));
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
   });
 }
 
