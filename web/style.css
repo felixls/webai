@@ -254,6 +254,43 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 .msg-del:hover { color: var(--danger); }
 .msg-act.speaking { color: var(--accent); }
 
+/* inline editor for a user message (edit action): a textarea styled like
+   the user bubble, with save/cancel underneath */
+.edit-box {
+  margin-left: auto;
+  max-width: 75%;
+}
+.edit-box textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  color: var(--text);
+  background: var(--user-bubble);
+  border: 1px solid var(--hairline);
+  border-radius: 14px 14px 4px 14px;
+  padding: 9px 14px;
+  resize: none;
+  overflow-y: auto;
+}
+.edit-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+.edit-save:hover { color: var(--accent); }
+.edit-cancel:hover { color: var(--danger); }
+
+/* KaTeX math: wide display equations scroll instead of overflowing, and
+   inline math keeps its baseline inside text */
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 0;
+}
+.content .katex { font-size: 1.05em; }
+
 @media (hover: none) {
   .msg-bar { opacity: 0.7; }
 }
@@ -1639,6 +1676,7 @@ dialog details .details-body {
   #open-sidebar { display: inline-block; }
   #close-sidebar { display: inline-block; }
   .msg.user .content { max-width: 90%; }
+  .edit-box { max-width: 90%; }
   .msg.user .msg-bar { right: auto; left: 0; }
   .msg:not(.user) .msg-bar { left: 0; }
 }

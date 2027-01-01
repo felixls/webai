@@ -60,7 +60,9 @@ let hasSearch = false;
 // sandbox configured on the server; data file uploads only work with it.
 let hasPybox = false;
 // sessionId ties the conversation's uploaded files to the server-side
-// in-memory file store (X-Session-Id header).
+// in-memory file store (X-Session-Id header). Each conversation carries its
+// own sessionId (convo.sessionId) so threads do not share files; the global
+// one is only a fallback for requests without an open conversation.
 let sessionId = store.get("webai.sessionId", null) || uid();
 store.set("webai.sessionId", sessionId);
 // deepResearch: when on, send posts /api/research instead of /api/chat.
@@ -79,6 +81,9 @@ for (const [k, v] of Object.entries(store.get("webai.narrated", {}))) {
   }
 }
 let activeStream = null; // { controller }
+// editingUid: the uid of the user message being inline-edited, null when
+// none is. Only one message can be edited at a time.
+let editingUid = null;
 let keyRetry = null;
 let capsLevels = []; // reasoning_effort levels the engine advertises
 let ctxSize = 0; // context window size, when the engine reports one
@@ -438,7 +443,7 @@ function touchConvo(convo) {
 function ensureConvo() {
   let convo = currentConvo();
   if (convo) return convo;
-  convo = { id: uid(), title: "", messages: [], updatedAt: Date.now() };
+  convo = { id: uid(), title: "", messages: [], updatedAt: Date.now(), sessionId: uid() };
   convos.unshift(convo);
   currentId = convo.id;
   renderSidebar();
@@ -459,7 +464,9 @@ function engineHeaders() {
   if (settings.apiKey) h["X-Engine-Key"] = settings.apiKey;
   if (settings.mementoKey) h["X-Memento-Key"] = settings.mementoKey;
   if (settings.webTools !== false && hasSearch) h["X-Web-Tools"] = "1";
-  h["X-Session-Id"] = sessionId;
+  const c = currentConvo();
+  if (c && !c.sessionId) c.sessionId = uid(); // migrate older conversations
+  h["X-Session-Id"] = (c && c.sessionId) || sessionId;
   return h;
 }
 
@@ -1218,6 +1225,15 @@ function codeBlock(b) {
   return html + "</div>";
 }
 
+function renderMath(spec) {
+  if (typeof katex === "undefined") return "<code>" + esc(spec.tex) + "</code>";
+  try {
+    return katex.renderToString(spec.tex, { displayMode: spec.display, throwOnError: false });
+  } catch {
+    return "<code>" + esc(spec.tex) + "</code>";
+  }
+}
+
 function renderMarkdown(src) {
   const blocks = [];
   // Tolerate harness models that write the widget fences without the
@@ -1231,6 +1247,20 @@ function renderMarkdown(src) {
     blocks.push({ lang: lang.trim(), code: code.replace(/\n$/, "") });
     return "\u0000B" + (blocks.length - 1) + "\u0000";
   });
+  // Math segments come out before escaping and are rendered with KaTeX at
+  // the end: $$…$$ and \[…\] are display math, \(…\) and $…$ inline.
+  const math = [];
+  const mathPh = (tex, display) => {
+    math.push({ tex, display });
+    return "\u0000M" + (math.length - 1) + "\u0000";
+  };
+  src = src.replace(/\$\$([\s\S]+?)\$\$/g, (_, tex) => mathPh(tex.trim(), true));
+  src = src.replace(/\\\[([\s\S]+?)\\\]/g, (_, tex) => mathPh(tex.trim(), true));
+  src = src.replace(/\\\(([\s\S]+?)\\\)/g, (_, tex) => mathPh(tex.trim(), false));
+  // Inline $…$: the delimiters hug the TeX (no space just inside), so "$5
+  // and $10" in prose is not mistaken for math; a digit right after the
+  // closing $ also means currency, not a delimiter.
+  src = src.replace(/(^|[^\\$])\$(?=\S)([^$\n]+?\S)\$(?!\d)/g, (_, pre, tex) => pre + mathPh(tex, false));
   src = esc(src);
 
   const out = [];
@@ -1249,6 +1279,13 @@ function renderMarkdown(src) {
     if (/^\s*\u0000B\d+\u0000\s*$/.test(line)) {
       flush();
       out.push(line.replace(/^\s*\u0000B(\d+)\u0000\s*$/, (_, n) => codeBlock(blocks[+n])));
+      continue;
+    }
+
+    // a lone display-math placeholder gets its own block, not a paragraph
+    if (/^\s*\u0000M\d+\u0000\s*$/.test(line)) {
+      flush();
+      out.push(line.trim());
       continue;
     }
 
@@ -1334,7 +1371,10 @@ function renderMarkdown(src) {
   }
   flush();
 
-  return out.join("\n").replace(/\u0000B(\d+)\u0000/g, (_, n) => codeBlock(blocks[+n]));
+  return out
+    .join("\n")
+    .replace(/\u0000B(\d+)\u0000/g, (_, n) => codeBlock(blocks[+n]))
+    .replace(/\u0000M(\d+)\u0000/g, (_, n) => renderMath(math[+n]));
 }
 
 // ------------------------------------------------------------- rendering
@@ -1351,6 +1391,7 @@ function renderSidebar() {
     open.textContent = c.title || "(untitled)";
     open.addEventListener("click", () => {
       currentId = c.id;
+      editingUid = null;
       persist();
       syncDeepFromConvo();
       renderSidebar();
@@ -4845,6 +4886,22 @@ function renderChat() {
         retryBtn.dataset.idx = i;
         bar.append(retryBtn);
       }
+      if (m.role === "user") {
+        const resendBtn = document.createElement("button");
+        resendBtn.className = "msg-act msg-resend";
+        resendBtn.type = "button";
+        resendBtn.title = "Re-send this question";
+        resendBtn.textContent = "resend";
+        resendBtn.dataset.idx = i;
+        bar.append(resendBtn);
+        const editBtn = document.createElement("button");
+        editBtn.className = "msg-act msg-edit";
+        editBtn.type = "button";
+        editBtn.title = "Edit and re-send";
+        editBtn.textContent = "edit";
+        editBtn.dataset.idx = i;
+        bar.append(editBtn);
+      }
       const delBtn = document.createElement("button");
       delBtn.className = "msg-act msg-del";
       delBtn.type = "button";
@@ -4951,8 +5008,13 @@ function renderChat() {
     mountBatchEmbeds(content, m);
 
     if (m.role === "user") {
-      // user messages: plain right-aligned text, no bubble, no label
-      art.append(content);
+      // user messages: plain right-aligned text, no bubble, no label.
+      // The one being edited is replaced by an inline textarea instead.
+      if (m.uid && m.uid === editingUid) {
+        art.append(buildEditBox(m, i));
+      } else {
+        art.append(content);
+      }
     } else {
       const body = document.createElement("div");
       body.className = "msg-body";
@@ -5464,6 +5526,113 @@ function buildMessages(convo) {
     msgs.push.apply(msgs, messageOut(m));
   }
   return msgs;
+}
+
+// Re-send a user question: the turns after it were built on the old
+// exchange, so they are dropped and the model answers again from this point.
+function resendMessage(convo, idx) {
+  if (!convo || activeStream) return;
+  const msg = convo.messages[idx];
+  if (!msg || msg.role !== "user" || msg.pending) return;
+  convo.messages.length = idx + 1;
+  editingUid = null;
+  const reply = { uid: uid(), role: "assistant", content: "", pending: true };
+  convo.messages.push(reply);
+  touchConvo(convo);
+  renderChat();
+  persist();
+  chat(convo, reply);
+}
+
+// startEdit swaps a user message for an inline textarea (see buildEditBox).
+function startEdit(convo, idx) {
+  if (!convo || activeStream) return;
+  const msg = convo.messages[idx];
+  if (!msg || msg.role !== "user" || msg.pending) return;
+  editingUid = msgUid(msg);
+  renderChat();
+  const ta = $("#chat").querySelector(".edit-box textarea");
+  if (ta) {
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  }
+}
+
+// Saves the edited text. The turns that followed were built on the old text,
+// so they are dropped and the model answers again; an unchanged save just
+// closes the editor.
+function saveEdit(idx) {
+  const convo = currentConvo();
+  const msg = convo && convo.messages[idx];
+  if (!msg) return;
+  const ta = $("#chat").querySelector(".edit-box textarea");
+  const text = (ta ? ta.value : msg.content).replace(/\s+$/, "");
+  editingUid = null;
+  if (text && text !== msg.content) {
+    msg.content = text;
+    convo.messages.length = idx + 1;
+    const reply = { uid: uid(), role: "assistant", content: "", pending: true };
+    convo.messages.push(reply);
+    touchConvo(convo);
+    renderChat();
+    persist();
+    chat(convo, reply);
+  } else {
+    touchConvo(convo);
+    renderChat();
+    persist();
+  }
+}
+
+function cancelEdit() {
+  editingUid = null;
+  renderChat();
+}
+
+// The inline editor for a user message: textarea plus save/cancel. Save
+// (button, Enter, or Cmd/Ctrl+Enter) rewrites the message and re-sends it;
+// Shift+Enter inserts a newline; Escape cancels. The textarea grows with
+// its content.
+function buildEditBox(m, idx) {
+  const box = document.createElement("div");
+  box.className = "edit-box";
+  const ta = document.createElement("textarea");
+  ta.value = m.content || "";
+  ta.rows = Math.min(12, Math.max(2, (m.content || "").split("\n").length));
+  const grow = () => {
+    ta.style.height = "auto";
+    ta.style.height = Math.min(window.innerHeight * 0.5, ta.scrollHeight) + "px";
+  };
+  ta.addEventListener("input", grow);
+  ta.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      saveEdit(idx);
+    } else if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      saveEdit(idx);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      cancelEdit();
+    }
+  });
+  const actions = document.createElement("div");
+  actions.className = "edit-actions";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "msg-act edit-cancel";
+  cancel.title = "Cancel editing";
+  cancel.textContent = "cancel";
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "msg-act edit-save";
+  save.title = "Save and re-send";
+  save.textContent = "save";
+  save.dataset.idx = idx;
+  actions.append(cancel, save);
+  box.append(ta, actions);
+  requestAnimationFrame(grow);
+  return box;
 }
 
 function deleteMessage(convo, idx) {
@@ -6236,6 +6405,26 @@ $("#chat").addEventListener("click", (e) => {
   const rbtn = e.target.closest(".msg-retry");
   if (rbtn) {
     retryMessage(currentConvo(), Number(rbtn.dataset.idx));
+    return;
+  }
+  const rsbtn = e.target.closest(".msg-resend");
+  if (rsbtn) {
+    resendMessage(currentConvo(), Number(rsbtn.dataset.idx));
+    return;
+  }
+  const ebtn = e.target.closest(".msg-edit");
+  if (ebtn) {
+    startEdit(currentConvo(), Number(ebtn.dataset.idx));
+    return;
+  }
+  const esbtn = e.target.closest(".edit-save");
+  if (esbtn) {
+    saveEdit(Number(esbtn.dataset.idx));
+    return;
+  }
+  const ecanbtn = e.target.closest(".edit-cancel");
+  if (ecanbtn) {
+    cancelEdit();
     return;
   }
   const dbtn = e.target.closest(".msg-del");

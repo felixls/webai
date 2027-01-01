@@ -6,7 +6,7 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends potrace libcairo2 libagg2 libpotrace0 \
   && apt-get install -y --no-install-recommends build-essential libcairo2-dev libagg-dev libpotrace-dev pkg-config \
   && pip install --no-cache-dir \
-  pandas openpyxl xlrd matplotlib pyarrow pdfplumber pypdf python-docx pycairo opencv-python-headless pypotrace \
+  pandas openpyxl xlrd matplotlib pyarrow pdfplumber pypdf python-docx pycairo opencv-python-headless pypotrace vtracer \
   && apt-get purge -y build-essential libcairo2-dev libagg-dev libpotrace-dev pkg-config \
   && apt-get autoremove -y \
   && rm -rf /var/lib/apt/lists/*
