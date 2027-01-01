@@ -24,6 +24,7 @@ no toolchain. The whole thing is one binary you can copy to a server.
 - [Endpoints](#endpoints)
 - [Command backend (AI harness)](#command-backend-ai-harness)
 - [Web tools](#web-tools)
+- [Code interpreter (pybox)](#code-interpreter-pybox)
 - [What you get](#what-you-get)
 - [Dev](#dev)
 
@@ -95,6 +96,8 @@ flag-free.
 | `-tts-key` | `WEBAI_TTS_KEY` | empty | API key for the kokoro TTS server |
 | `-stt` | `WEBAI_STT_URL` | empty | wyoming STT server `host:port` used for speech-to-text |
 | `-memento` | `MEMENTO_URL` | empty | memento memory API base URL used by the memory tools; empty disables them |
+| `-pybox` | `WEBAI_PYBOX_URL` | `http://localhost:8091` | python sandbox base URL used by the code interpreter (`run_python` / `list_files`); empty disables it |
+| `-pybox-timeout` | `WEBAI_PYBOX_TIMEOUT` | `120s` | per-execution timeout of the code interpreter |
 
 ## API key
 
@@ -118,6 +121,9 @@ per browser; empty values fall back to the server defaults.
 | POST | `/api/tts` | `{text, voice}` in, mp3 out: read-aloud responses, proxied from `<tts>/audio/speech` (kokoro); empty voice falls back to `af_heart` |
 | GET | `/api/tts/voices` | `{voices: [...]}` out: the kokoro voice list for the Settings picker, normalized from strings or `{id, name}` objects; failures answer empty so the browser keeps its fallback list |
 | POST | `/api/stt` | WAV in, `{text}` out: dictation, transcribed by a wyoming STT server (`-stt`; `X-Web-Stt-Url` overrides per request) |
+| GET | `/api/files/{id}` | a file attached to the conversation or produced by the code interpreter, served as a download |
+| POST | `/api/research` | `{query, model?}` in, `{id, status}` out: starts an async deep research job (needs `-search`) |
+| GET | `/api/research/{id}` | `{status, steps, sources, report}` out: poll the job; `report` is filled when it finishes |
 
 Engine-specific body fields (`top_k`, `min_p`, ...) pass through untouched;
 the proxy only adds `tools` and appends messages when the tool loop runs.
@@ -131,7 +137,7 @@ is run via `sh -c` and speaks a simple contract:
 - **stdin**: the request the browser would have sent, as JSON:
   `{"model": "...", "messages": [{"role": "...", "content": "..."}]}`
 - **stdout**: the answer as markdown, streamed line by line (each line
-  becomes an SSE delta event, so the UI still shows live output)
+  becomes an SSE delta event, so the UI still shows live output).
 - **stderr**: ignored, except in the error message when the command fails
   before printing anything (then `/api/chat` answers 502)
 
@@ -193,6 +199,57 @@ API key:
   change is not visible yet
 
 Without a key in the browser the model never sees them.
+
+## Code interpreter (pybox)
+
+The code interpreter lets the model execute Python in a sandbox: upload
+CSV/Excel/PDF/JSON files, ask for cleaning, statistics or charts, and get
+back downloadable files (CSV, XLSX, PNG). The sandbox is a small sidecar
+service, **pybox** — it needs its own Python image, so it runs separately
+from the webai binary.
+
+### Run pybox on localhost
+
+With Docker or Podman (recommended — same container definition as the deployed setup):
+
+```sh
+podman build -t pybox -f services/pybox/Containerfile .   # or: docker build ...
+podman run --rm -p 8091:8091 pybox
+```
+
+With a local Python 3.13+: install the libraries the sandbox offers, then
+start `server.py`:
+
+```sh
+python3 -m pip install pandas openpyxl xlrd matplotlib pyarrow pdfplumber pypdf python-docx
+python3 services/pybox/server.py          # listens on :8091
+```
+
+Then point webai at it (this is also the default, so it just works):
+
+```sh
+./bin/webai -engine http://localhost:8080            # WEBAI_PYBOX_URL defaults to http://localhost:8091
+./bin/webai -pybox http://localhost:8091
+./bin/webai -pybox ""                                # empty disables the interpreter
+```
+
+The health endpoint is `GET http://localhost:8091/live`. In the UI, the
+data-file upload chips and the `run_python` / `list_files` tools only
+appear once the server reports `hasPybox: true` (`/api/config`).
+
+Notes:
+
+- The sandbox keeps **files in memory only** — uploads and produced files
+  live in the webai process (per conversation session) and do not survive
+  a restart.
+- Every execution runs in a fresh temp directory inside the pybox
+  container, as an isolated interpreter (`python -I`), with a timeout
+  (`-pybox-timeout`, default 120s; up to 5 files and 10 MB each come back
+  as downloads).
+- Sandbox tuning is env-driven: `PYBOX_LISTEN` (`:8091`),
+  `PYBOX_MAX_BODY` (32 MB), `PYBOX_MAX_FILE_BYTES` (10 MB),
+  `PYBOX_MAX_FILES` (5), `PYBOX_MAX_CONCURRENCY` (4; extra requests get a
+  503 "pybox is busy").
 
 ## What you get
 

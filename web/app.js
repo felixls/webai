@@ -56,6 +56,15 @@ let convos = store.get("webai.convos", []);
 // hasSearch is reported by the server (/api/config): web tools only work
 // when a search API is configured there.
 let hasSearch = false;
+// hasPybox: the code interpreter (run_python/list_files) needs the pybox
+// sandbox configured on the server; data file uploads only work with it.
+let hasPybox = false;
+// sessionId ties the conversation's uploaded files to the server-side
+// in-memory file store (X-Session-Id header).
+let sessionId = store.get("webai.sessionId", null) || uid();
+store.set("webai.sessionId", sessionId);
+// deepResearch: when on, send posts /api/research instead of /api/chat.
+let deepResearch = settings.deepResearch === true;
 let currentId = store.get("webai.currentId", null);
 // Narrations are cached per message uid so a rewritten answer is only asked
 // for once. Bump the version when the rewrite changes: older entries were
@@ -441,13 +450,19 @@ function engineHeaders() {
   if (settings.apiKey) h["X-Engine-Key"] = settings.apiKey;
   if (settings.mementoKey) h["X-Memento-Key"] = settings.mementoKey;
   if (settings.webTools !== false && hasSearch) h["X-Web-Tools"] = "1";
+  h["X-Session-Id"] = sessionId;
   return h;
 }
 
 // ----------------------------------------------------------- attachments
 
 const MAX_IMG_DIM = 1280;
+const MAX_DATA_FILE = 10 * 1024 * 1024; // same cap the server enforces
+// DATA_FILE_ACCEPT is the picker's accept list with the code-interpreter
+// formats; without pybox the picker falls back to images only.
+const DATA_FILE_ACCEPT = "image/*,.csv,.tsv,.xlsx,.xls,.json,.jsonl,.parquet,.pdf,.txt,.md";
 let attachments = []; // image data URLs pending for the next message
+let dataFiles = []; // { name, mime, dataUrl, size } pending for the next message
 
 // Downscale large images so conversations stay inside the localStorage
 // quota; small files are kept as-is to preserve crispness.
@@ -491,12 +506,34 @@ async function addFiles(fileList) {
     try {
       if (file.type.startsWith("image/")) {
         attachments.push(await fileToDataUrl(file));
+        continue;
+      }
+      if (hasPybox && isDataFile(file) && file.size <= MAX_DATA_FILE) {
+        const dataUrl = await fileToDataUrl(file);
+        dataFiles.push({ name: file.name, mime: file.type || "application/octet-stream", dataUrl, size: file.size });
       }
     } catch {
       // unreadable file; skip it
     }
   }
   renderAttachments();
+}
+
+// isDataFile reports whether the extension is one the code interpreter can
+// process (CSV, Excel, JSON, Parquet, PDF, text).
+function isDataFile(file) {
+  const m = /\.([a-z0-9]+)$/i.exec(file.name || "");
+  if (!m) return false;
+  return [
+    "csv", "tsv", "xlsx", "xls", "json", "jsonl", "parquet",
+    "pdf", "txt", "md",
+  ].includes(m[1].toLowerCase());
+}
+
+function fmtSize(n) {
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+  if (n >= 1024) return Math.round(n / 1024) + " KB";
+  return n + " B";
 }
 
 function renderAttachments() {
@@ -520,7 +557,29 @@ function renderAttachments() {
     chip.append(img, rm);
     strip.appendChild(chip);
   });
-  strip.hidden = attachments.length === 0;
+  dataFiles.forEach((f, i) => {
+    const chip = document.createElement("span");
+    chip.className = "attach file-chip";
+    chip.title = f.name;
+    const label = document.createElement("span");
+    label.className = "file-chip-label";
+    label.textContent = f.name;
+    const meta = document.createElement("span");
+    meta.className = "file-chip-size";
+    meta.textContent = fmtSize(f.size);
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "rm";
+    rm.title = "Remove";
+    rm.textContent = "x";
+    rm.addEventListener("click", () => {
+      dataFiles.splice(i, 1);
+      renderAttachments();
+    });
+    chip.append(label, meta, rm);
+    strip.appendChild(chip);
+  });
+  strip.hidden = attachments.length === 0 && dataFiles.length === 0;
 }
 
 // -------------------------------------------------------- speech to text
@@ -1331,6 +1390,11 @@ function messageView(m) {
 
 function toolDetail(a) {
   const args = a.args || {};
+  if (a.name === "run_python") {
+    const code = String(args.code || "").trim();
+    const first = code.split("\n").find((l) => l.trim()) || "python";
+    return first.length > 70 ? first.slice(0, 67) + "..." : first;
+  }
   const q = String(args.query || args.question || args.instruction || args.content || args.path || args.url || args.ticker || args.place || "");
   return q.length > 70 ? q.slice(0, 67) + "..." : q;
 }
@@ -1350,6 +1414,8 @@ function toolActivity(m) {
     name.textContent =
       a.name === "web_search" ? "search" :
       a.name === "web_fetch" ? "fetch" :
+      a.name === "run_python" ? "python" :
+      a.name === "list_files" ? "files" :
       a.name === "stock_chart" ? "chart" :
       a.name === "weather_forecast" ? "weather" :
       a.name === "product_search" ? "products" :
@@ -1366,10 +1432,81 @@ function toolActivity(m) {
 
     const status = document.createElement("span");
     status.className = "tool-status";
-    status.textContent = a.result ? "ok" : "...";
+    if (a.result && String(a.result).startsWith("error:")) {
+      status.textContent = "error";
+      status.classList.add("err");
+    } else {
+      status.textContent = a.result ? "ok" : "...";
+    }
 
     row.append(name, detail, status);
     box.appendChild(row);
+  }
+  return box;
+}
+
+// producedFiles extracts the files a run_python tool call produced: the
+// tool result carries "- name (mime, N bytes) id=XXXX" lines.
+function producedFiles(m) {
+  if (!m.activity || !m.activity.length) return [];
+  const out = [];
+  for (const a of m.activity) {
+    if (a.name !== "run_python" || !a.result) continue;
+    const re = /^- (.+?) \(([^,]+), (\d+) bytes\) id=([0-9a-f]+)$/gm;
+    let match;
+    while ((match = re.exec(a.result)) !== null) {
+      out.push({ name: match[1], mime: match[2], size: Number(match[3]), id: match[4] });
+    }
+  }
+  return out;
+}
+
+// researchCard renders the deep-research job status: spinner, query and
+// the live step log; the report replaces it when the job is done.
+// RESEARCH_STEP_CHARS caps one progress line: fetched page titles can be
+// paragraphs long and would push the card off screen.
+const RESEARCH_STEP_CHARS = 140;
+
+// clipStepText truncates one research step line at a word boundary.
+function clipStepText(text) {
+  const s = (text || "").trim().replace(/\s+/g, " ");
+  if (s.length <= RESEARCH_STEP_CHARS) return s;
+  const cut = s.slice(0, RESEARCH_STEP_CHARS);
+  const sp = cut.lastIndexOf(" ");
+  return (sp > 40 ? cut.slice(0, sp) : cut) + "\u2026";
+}
+
+function researchCard(m) {
+  const box = document.createElement("div");
+  box.className = "research-card" + (m.research.status === "error" ? " error" : "");
+  const head = document.createElement("div");
+  head.className = "research-head";
+  const spin = document.createElement("span");
+  spin.className = "research-spin";
+  const label = document.createElement("span");
+  const status = m.research.status;
+  label.textContent =
+    status === "error" ? "Research failed" :
+    status === "queued" ? "Research queued\u2026" :
+    "Deep research in progress\u2026";
+  head.append(spin, label);
+  box.appendChild(head);
+  const steps = m.research.steps || [];
+  if (steps.length) {
+    const list = document.createElement("ul");
+    list.className = "research-steps";
+    for (const st of steps.slice(-8)) {
+      const li = document.createElement("li");
+      li.textContent = clipStepText(st.text || st.phase);
+      list.appendChild(li);
+    }
+    box.appendChild(list);
+  }
+  if (m.research.error && status !== "error") {
+    const err = document.createElement("div");
+    err.className = "research-err";
+    err.textContent = m.research.error;
+    box.appendChild(err);
   }
   return box;
 }
@@ -4718,6 +4855,44 @@ function renderChat() {
       art.append(buildThoughts(m, view.reasoning));
     }
 
+    // Deep research job card: spinner + live steps until the report lands.
+    if (m.research && m.research.status !== "done") {
+      art.append(researchCard(m));
+    }
+
+    // Files produced by run_python: download cards (images inline).
+    const produced = producedFiles(m);
+    if (produced.length) {
+      const box = document.createElement("div");
+      box.className = "produced-files";
+      for (const f of produced) {
+        if ((f.mime || "").startsWith("image/")) {
+          const im = document.createElement("img");
+          im.src = "/api/files/" + f.id;
+          im.alt = f.name;
+          im.className = "produced-img";
+          im.addEventListener("click", () => openOverlay('<img src="/api/files/' + f.id + '" alt="">'));
+          box.appendChild(im);
+        } else {
+          const a = document.createElement("a");
+          a.className = "produced-card";
+          a.href = "/api/files/" + f.id;
+          a.download = f.name;
+          const label = document.createElement("span");
+          label.className = "produced-name";
+          label.textContent = f.name;
+          const meta = document.createElement("span");
+          meta.className = "produced-size";
+          meta.textContent = fmtSize(f.size || 0);
+          a.append(label, meta);
+          box.appendChild(a);
+        }
+      }
+      const body = art.querySelector(".msg-body") || art.querySelector(".content");
+      if (body) art.insertBefore(box, body);
+      else art.append(box);
+    }
+
     if (m.role === "assistant") {
       const tools = toolActivity(m);
       if (tools) art.append(tools);
@@ -4810,12 +4985,23 @@ function renderChat() {
 
 let renderQueued = false;
 function scheduleRender() {
-  if (renderQueued || !activeStream) return;
+  if (renderQueued) return;
   renderQueued = true;
   requestAnimationFrame(() => {
     renderQueued = false;
-    renderStreamingMsg();
+    // no active stream (e.g. deep research polls): fall back to a full render
+    if (!activeStream) renderChat();
+    else renderStreamingMsg();
   });
+}
+
+// contentAnchor is the direct child of the article that the thoughts block
+// and the tool rows are inserted before: the .content div for user messages
+// (appended straight to the article), the .msg-body wrapper for assistant
+// messages (content is nested inside it). insertBefore throws when the
+// reference node is not a direct child, so resolve the anchor per shape.
+function contentAnchor(art) {
+  return art.querySelector(":scope > .content") || art.querySelector(":scope > .msg-body");
 }
 
 // Updates the streaming message in place. Rebuilding the whole chat on every
@@ -4837,7 +5023,7 @@ function renderStreamingMsg() {
   if (view.reasoning || msg.pending) {
     if (!det) {
       det = buildThoughts(msg, view.reasoning);
-      art.insertBefore(det, art.querySelector(".content"));
+      art.insertBefore(det, contentAnchor(art));
     }
     det.querySelector("summary").textContent = view.reasoning ? "Thoughts" : "Thinking...";
     det.querySelector(".thoughts-body").innerHTML = renderMarkdown(view.reasoning);
@@ -4851,7 +5037,7 @@ function renderStreamingMsg() {
     if (tb) {
       tb.replaceWith(freshTools);
     } else {
-      art.insertBefore(freshTools, art.querySelector(".content"));
+      art.insertBefore(freshTools, contentAnchor(art));
     }
   } else if (tb) {
     tb.remove();
@@ -5029,18 +5215,28 @@ function modelPopOpen() {
 
 function openModelPop() {
   $("#model-pop").hidden = false;
-  $("#model").classList.add("active");
+  const chip = $("#model");
+  chip.classList.add("active");
+  chip.setAttribute("aria-expanded", "true");
   const search = $("#model-search");
   search.value = "";
   renderModelList("");
-  // focus on the next tick: the opening click would otherwise bubble to the
-  // document listener and close the popover right away
-  setTimeout(() => search.focus(), 0);
+  // touch: do not auto-focus, the keyboard would cover the list; the search
+  // box is one tap away and --app-height keeps the panel above the keyboard.
+  // fine pointers keep the old behavior.
+  const coarse = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+  if (!coarse) {
+    // focus on the next tick: the opening click would otherwise bubble to the
+    // document listener and close the popover right away
+    setTimeout(() => search.focus(), 0);
+  }
 }
 
 function closeModelPop() {
   $("#model-pop").hidden = true;
-  $("#model").classList.remove("active");
+  const chip = $("#model");
+  chip.classList.remove("active");
+  chip.setAttribute("aria-expanded", "false");
 }
 
 $("#model").addEventListener("click", () => {
@@ -5184,6 +5380,48 @@ function userContent(m) {
   return parts;
 }
 
+// lastUserFiles returns the data files attached to the most recent user
+// message: the server stores them per session so run_python can use them.
+function lastUserFiles(convo) {
+  for (let i = convo.messages.length - 1; i >= 0; i--) {
+    const m = convo.messages[i];
+    if (m.role === "user" && m.files && m.files.length) return m.files;
+    if (m.role === "user") return [];
+  }
+  return [];
+}
+
+// lastUserImages returns the image data URLs of the most recent user
+// message. Like the data files they ride along in body.files so the server
+// stores them in the session store and run_python/list_files can reach
+// them (e.g. "make this image grayscale").
+function lastUserImages(convo) {
+  for (let i = convo.messages.length - 1; i >= 0; i--) {
+    const m = convo.messages[i];
+    if (m.role === "user" && m.images && m.images.length) return m.images;
+    if (m.role === "user") return [];
+  }
+  return [];
+}
+
+function imageMime(dataUrl) {
+  const m = /^data:([^;,]+)/.exec(dataUrl || "");
+  return m ? m[1] : "image/jpeg";
+}
+
+function imageExt(dataUrl) {
+  switch (imageMime(dataUrl)) {
+    case "image/png":
+      return "png";
+    case "image/webp":
+      return "webp";
+    case "image/gif":
+      return "gif";
+    default:
+      return "jpg";
+  }
+}
+
 function messageOut(m) {
   if (m.role === "assistant" && m.activity && m.activity.length) {
     const out = {
@@ -5255,11 +5493,12 @@ function retryMessage(convo, idx) {
 
 async function send() {
   const text = $("#input").value.trim();
-  if ((!text && !attachments.length) || activeStream) return;
+  if ((!text && !attachments.length && !dataFiles.length) || activeStream) return;
 
   const convo = ensureConvo();
   const userMsg = { uid: uid(), role: "user", content: text };
   if (attachments.length) userMsg.images = attachments.slice();
+  if (dataFiles.length) userMsg.files = dataFiles.map((f) => ({ name: f.name, mime: f.mime, dataUrl: f.dataUrl, size: f.size }));
   convo.messages.push(userMsg);
   if (!convo.title) convo.title = (text || "media").replace(/\s+/g, " ").slice(0, 48);
   touchConvo(convo);
@@ -5267,6 +5506,7 @@ async function send() {
   $("#input").value = "";
   autoGrow();
   attachments = [];
+  dataFiles = [];
   renderAttachments();
   autoGrow();
   hideNotice();
@@ -5276,7 +5516,84 @@ async function send() {
   renderChat();
   persist();
 
+  if (deepResearch) {
+    await deepResearchRun(convo, userMsg, msg);
+    return;
+  }
   await chat(convo, msg);
+}
+
+// deepResearchRun posts the question to /api/research and polls the job
+// until it finishes; the report lands in the assistant message. The job is
+// independent of the chat stream, so the user can keep chatting meanwhile.
+async function deepResearchRun(convo, userMsg, msg) {
+  const researchText = userMsg.content || (userMsg.files && userMsg.files.length ? "Research the attached files." : "");
+  msg.research = { id: null, status: "queued", steps: [] };
+  scheduleRender();
+  let jobId = null;
+  try {
+    const body = { query: researchText, model: modelValue() || undefined };
+    // Attached documents ride along so the research is grounded in them.
+    if (userMsg.files && userMsg.files.length) {
+      body.files = userMsg.files.map((f) => ({
+        name: f.name,
+        mime: f.mime,
+        data_b64: f.dataUrl.slice(f.dataUrl.indexOf(",") + 1),
+      }));
+    }
+    const res = await fetch("/api/research", {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" }, engineHeaders()),
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error((data.error && data.error.message) || "HTTP " + res.status);
+    }
+    jobId = (await res.json()).id;
+    msg.research.id = jobId;
+  } catch (err) {
+    msg.research.status = "error";
+    msg.research.error = String(err.message || err);
+    msg.pending = false;
+    scheduleRender();
+    return;
+  }
+
+  const poll = async () => {
+    let job = null;
+    try {
+      const res = await fetch("/api/research/" + encodeURIComponent(jobId), { headers: engineHeaders() });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      job = await res.json();
+    } catch (err) {
+      // transient poll failures are retried on the next tick
+      msg.research.error = String(err.message || err);
+      setTimeout(poll, 4000);
+      return;
+    }
+    msg.research.status = job.status;
+    msg.research.steps = job.steps || [];
+    msg.research.error = job.error || "";
+    if (job.status === "done") {
+      msg.content = job.report || "(empty report)";
+      msg.pending = false;
+      scheduleRender();
+      persist();
+      loadFollowups(convo, msg);
+      return;
+    }
+    if (job.status === "error") {
+      msg.content = "Research failed: " + (job.error || "unknown error");
+      msg.pending = false;
+      scheduleRender();
+      persist();
+      return;
+    }
+    scheduleRender();
+    setTimeout(poll, 2000);
+  };
+  poll();
 }
 
 async function chat(convo, msg) {
@@ -5287,6 +5604,24 @@ async function chat(convo, msg) {
   if (settings.maxTokens !== "") body.max_tokens = Number(settings.maxTokens);
   if (settings.thinking) body.reasoning_effort = settings.thinking;
   body.stream_options = { include_usage: true };
+  // Data files and images attached to the LAST user message ride along, so
+  // the server stores them in the conversation's file store for the code
+  // interpreter (run_python and list_files see them as ordinary files).
+  if (hasPybox) {
+    const entries = lastUserFiles(convo).map((f) => ({
+      name: f.name,
+      mime: f.mime,
+      data_b64: f.dataUrl.slice(f.dataUrl.indexOf(",") + 1),
+    }));
+    lastUserImages(convo).forEach((u, i) => {
+      entries.push({
+        name: "image_" + (i + 1) + "." + imageExt(u),
+        mime: imageMime(u),
+        data_b64: u.slice(u.indexOf(",") + 1),
+      });
+    });
+    if (entries.length) body.files = entries;
+  }
 
   const controller = new AbortController();
   activeStream = { controller, convo, msg };
@@ -5831,8 +6166,25 @@ document.addEventListener("dragleave", (e) => {
 document.addEventListener("drop", (e) => {
   e.preventDefault();
   $("#composer").classList.remove("dragover");
-  const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter((f) => f.type.startsWith("image/"));
+  const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter(
+    (f) => f.type.startsWith("image/") || (hasPybox && isDataFile(f)),
+  );
   if (files.length) addFiles(files);
+});
+
+// deep research toggle (DeepSeek style): when on, send runs the async
+// research job instead of a normal chat completion.
+function syncDeepBtn() {
+  const btn = $("#deep-research");
+  btn.classList.toggle("active", deepResearch);
+  btn.setAttribute("aria-pressed", deepResearch ? "true" : "false");
+}
+$("#deep-research").addEventListener("click", () => {
+  deepResearch = !deepResearch;
+  settings.deepResearch = deepResearch;
+  saveSettings();
+  syncDeepBtn();
+  $("#input").focus();
 });
 
 $("#chat").addEventListener("click", (e) => {
@@ -5948,9 +6300,15 @@ function init() {
       serverSttUrl = cfg.sttUrl || "";
       updateMicState();
       hasSearch = !!cfg.hasSearch;
+      hasPybox = !!cfg.hasPybox;
+      // without the sandbox the picker only offers images: data files would
+      // be dropped silently otherwise.
+      $("#attach-file").accept = hasPybox ? DATA_FILE_ACCEPT : "image/*";
       const wt = $("#set-webtools");
       wt.disabled = !hasSearch;
       if (!hasSearch) wt.checked = false;
+      $("#deep-research").hidden = !hasSearch;
+      syncDeepBtn();
     })
     .catch(() => {});
 }

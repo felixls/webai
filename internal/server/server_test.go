@@ -330,6 +330,87 @@ func TestChatToolLoop(t *testing.T) {
 	}
 }
 
+// TestChatJSONEngineToolLoop: engines that ignore stream:true answer with
+// plain JSON. When such an engine needs tool rounds the proxy switches the
+// response to event-stream, so the UI still receives the tool events and
+// the final answer as deltas.
+func TestChatJSONEngineToolLoop(t *testing.T) {
+	search := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"results":[{"title":"llama.cpp","url":"https://github.com/ggml-org/llama.cpp","snippet":"LLM inference in C/C++"}]}`)
+	}))
+	defer search.Close()
+
+	var engineCalls int
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		engineCalls++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if engineCalls == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"content": "",
+						"tool_calls": []map[string]any{{
+							"id":       "call_1",
+							"type":     "function",
+							"function": map[string]any{"name": "web_search", "arguments": `{"query": "llama.cpp"}`},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		msgs, _ := body["messages"].([]any)
+		found := false
+		for _, m := range msgs {
+			msg, _ := m.(map[string]any)
+			if msg["role"] == "tool" {
+				content, _ := msg["content"].(string)
+				if strings.Contains(content, "ggml-org/llama.cpp") {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Errorf("tool result message missing from second request")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": "It is a C/C++ library."}}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5},
+		})
+	}))
+	defer engine.Close()
+
+	s := testServer(engine.URL)
+	s.cfg.SearchURL = search.URL
+
+	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"messages":[{"role":"user","content":"what is llama.cpp?"}]}`))
+	req.Header.Set("X-Web-Tools", "1")
+	rec := httptest.NewRecorder()
+	s.handleChat(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Header().Get("Content-Type"), "text/event-stream") {
+		t.Errorf("content type = %q, want event-stream after tool rounds", rec.Header().Get("Content-Type"))
+	}
+	out := rec.Body.String()
+	if !strings.Contains(out, "It is a C/C++ library.") {
+		t.Errorf("final content missing from %q", out)
+	}
+	if !strings.Contains(out, `"phase":"start"`) || !strings.Contains(out, `"phase":"result"`) {
+		t.Errorf("tool events missing from %q", out)
+	}
+	if !strings.Contains(out, "data: [DONE]") {
+		t.Errorf("[DONE] missing from %q", out)
+	}
+	if engineCalls != 2 {
+		t.Errorf("engine calls = %d, want 2", engineCalls)
+	}
+}
+
 // TestDropBrokenCalls: engines occasionally stream a tool call with an empty
 // or partial function payload; those must not be sent back to the engine.
 func TestDropBrokenCalls(t *testing.T) {

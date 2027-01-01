@@ -6,6 +6,7 @@ package config
 import (
 	"flag"
 	"os"
+	"time"
 )
 
 // Default upstream URLs and addresses; flags and env vars override them.
@@ -27,6 +28,7 @@ const (
 	DefaultTvmazeURL      = "https://www.tvmaze.com"
 	DefaultCoverURL       = "https://covers.openlibrary.org/b/id"
 	DefaultMementoURL     = ""
+	DefaultPyBoxURL       = "http://localhost:8091"
 )
 
 // Config is the runtime configuration; every field maps to a flag with an
@@ -52,12 +54,25 @@ type Config struct {
 	TvmazeURL      string
 	CoverURL       string
 	MementoURL     string
+	PyBoxURL       string
+	PyBoxTimeout   time.Duration
 }
 
 // EnvOr returns the env var when set, else the default.
 func EnvOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return def
+}
+
+// EnvDurationOr parses the env var as a Go duration, falling back to def
+// when unset or unparseable.
+func EnvDurationOr(key string, def time.Duration) time.Duration {
+	if v := os.Getenv(key); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
 	}
 	return def
 }
@@ -85,4 +100,6 @@ func RegisterFlags(cfg *Config) {
 	flag.StringVar(&cfg.TvmazeURL, "tvmaze", EnvOr("WEBAI_TVMAZE_URL", DefaultTvmazeURL), "tvmaze base URL used by the media widget")
 	flag.StringVar(&cfg.CoverURL, "cover", EnvOr("WEBAI_COVER_URL", DefaultCoverURL), "open library covers base URL used by the media widget")
 	flag.StringVar(&cfg.MementoURL, "memento", EnvOr("MEMENTO_URL", DefaultMementoURL), "memento memory API base URL used by the memory tools; the API key is sent per request by the browser (X-Memento-Key)")
+	flag.StringVar(&cfg.PyBoxURL, "pybox", EnvOr("WEBAI_PYBOX_URL", DefaultPyBoxURL), "python sandbox (pybox) base URL used by the run_python tool and the code interpreter; empty disables it")
+	flag.DurationVar(&cfg.PyBoxTimeout, "pybox-timeout", EnvDurationOr("WEBAI_PYBOX_TIMEOUT", 120*time.Second), "per-execution timeout for the run_python tool")
 }

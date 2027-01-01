@@ -81,7 +81,9 @@
   right: 0;
   z-index: 30;
   width: min(280px, calc(100vw - 32px));
-  max-height: min(320px, 55vh);
+  /* --app-height tracks the visual viewport (app.js syncAppHeight), so the
+     panel shrinks with the mobile keyboard instead of hiding behind it */
+  max-height: min(320px, calc(var(--app-height, 100vh) * 0.55));
   display: flex;
   flex-direction: column;
   background: var(--surface);
@@ -255,6 +257,21 @@
 }
 #send:disabled { opacity: 0.4; cursor: default; }
 #send.stop { background: var(--surface-2); color: var(--text); }
+
+/* narrow screens: anchor the popover to the whole composer card instead of
+   the chip. The chip sits left of the mic/attach/send buttons, so right:0 on
+   #model-wrap pushed a 280px panel into negative x (clipped off the left
+   edge on 320-461px viewports). Anchoring to the card keeps it fully inside,
+   respecting the composer's safe-area padding; desktop keeps the old chip
+   anchoring. */
+@media (max-width: 640px) {
+  .composer-card { position: relative; }
+  #model-wrap { position: static; }
+  #model-pop {
+    right: 10px;
+    width: min(280px, calc(100% - 20px));
+  }
+}
 
 /* landscape phones: put input + action buttons on one row to save height */
 @media (max-width: 1024px) and (orientation: landscape) {

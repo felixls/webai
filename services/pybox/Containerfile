@@ -1,0 +1,17 @@
+FROM python:3.13-alpine
+
+# Build deps for the wheels that ship sdist-only extras; the runtime keeps
+# only the libraries the code interpreter needs.
+RUN apk add --no-cache --virtual .build-deps build-base \
+ && pip install --no-cache-dir \
+      pandas openpyxl xlrd matplotlib pyarrow pdfplumber pypdf python-docx \
+ && apk del .build-deps
+
+WORKDIR /app
+COPY services/pybox/server.py ./server.py
+
+ENV PYBOX_LISTEN=:8091
+EXPOSE 8091
+
+USER nobody
+ENTRYPOINT ["python", "server.py"]

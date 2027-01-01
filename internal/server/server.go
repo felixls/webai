@@ -13,21 +13,26 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/felixls/webai/config"
 )
 
 type server struct {
-	cfg     config.Config
-	client  *http.Client
-	web     fs.FS
-	httpSrv *http.Server
+	cfg       config.Config
+	client    *http.Client
+	web       fs.FS
+	httpSrv   *http.Server
+	files     *fileStore
+	research  *researchStore
+	previewMu sync.Mutex
+	previews  map[string]string // session ID -> cached schema preview
 }
 
 // NewServer builds the server with its HTTP client and the embedded web FS.
 func NewServer(cfg config.Config, web fs.FS) *server {
-	return &server{cfg: cfg, client: newHTTPClient(), web: web}
+	return &server{cfg: cfg, client: newHTTPClient(), web: web, files: newFileStore(), research: newResearchStore(), previews: map[string]string{}}
 }
 
 // Start serves the mux until ctx is cancelled, then shuts down gracefully;
@@ -89,6 +94,9 @@ func (s *server) mux(web fs.FS) *http.ServeMux {
 	mux.HandleFunc("GET /api/wiki", s.handleWiki)
 	mux.HandleFunc("GET /api/media", s.handleMedia)
 	mux.HandleFunc("GET /api/clock", s.handleClock)
+	mux.HandleFunc("GET /api/files/{id}", s.handleFileDownload)
+	mux.HandleFunc("POST /api/research", s.handleResearchStart)
+	mux.HandleFunc("GET /api/research/{id}", s.handleResearchGet)
 	return mux
 }
 
@@ -179,6 +187,7 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"cmd":       s.cfg.Cmd,
 		"hasKey":    s.cfg.APIKey != "",
 		"hasSearch": strings.TrimSpace(s.cfg.SearchURL) != "",
+		"hasPybox":  strings.TrimSpace(s.cfg.PyBoxURL) != "",
 		"ttsUrl":    s.cfg.TTSURL,
 		"hasTtsKey": s.cfg.TTSKey != "",
 		"sttUrl":    s.cfg.STTURL,
@@ -711,12 +720,31 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	messages, _ := body["messages"].([]any)
 	webTools := r.Header.Get("X-Web-Tools") == "1"
 
+	// Data files attached by the browser are stored per session and become
+	// visible to the model through the code interpreter tools.
+	pyboxOn := strings.TrimSpace(s.cfg.PyBoxURL) != ""
+	if rawFiles, ok := body["files"]; ok && pyboxOn {
+		if arr, ok := rawFiles.([]any); ok {
+			for _, f := range decodeChatFiles(arr) {
+				s.files.putUpload(r.Header.Get("X-Session-Id"), f.Name, f.Mime, f.Data)
+			}
+		}
+		delete(body, "files")
+	}
+
 	// Tool loop: the engine may answer with tool calls instead of text. We
 	// execute them against the search API, feed the results back and ask
 	// again, until the engine produces a final answer.
+	// sseMode records whether the response already became an event stream:
+	// a JSON-answering engine that needs tool rounds switches over so the
+	// tool rows and the final answer still reach the UI.
+	sseMode := false
 	for round := 0; ; round++ {
 		if webTools {
 			tools := webToolDefs()
+			if pyboxOn {
+				tools = append(tools, pyboxToolDefs()...)
+			}
 			// The memory tools need both a URL and an API key: without
 			// either, every call would fail, so they stay hidden until the
 			// server has a URL (-memento / MEMENTO_URL) and the browser
@@ -728,9 +756,9 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 			// The engine only sees the fence conventions through the tool
 			// definitions; append the hint as the last message as well, since
 			// trailing instructions land more reliably in the prompt. This is
-			// the path production (k3s) uses, where no harness wrapper runs.
+			// the path the HTTP backend uses, where no harness wrapper runs.
 			body["messages"] = append(append([]any{}, messages...),
-				map[string]any{"role": "system", "content": widgetHint})
+				map[string]any{"role": "system", "content": s.chatHint(r)})
 		} else {
 			delete(body, "tools")
 			body["messages"] = messages
@@ -781,17 +809,20 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.Header().Set("X-Accel-Buffering", "no")
-			w.WriteHeader(http.StatusOK)
+			if !sseMode {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("X-Accel-Buffering", "no")
+				w.WriteHeader(http.StatusOK)
+				sseMode = true
+			}
 
 			out := streamEngineChat(w, resp.Body)
 			_ = resp.Body.Close()
 
 			normalizeToolCallIDs(out.toolCalls)
 			out.toolCalls = dropBrokenCalls(out.toolCalls)
-			if !webTools || len(out.toolCalls) == 0 || round >= maxToolRounds {
+			if !webTools || len(out.toolCalls) == 0 || round >= s.toolRoundCap() {
 				return
 			}
 			messages = append(messages, assistantToolMessage(out.content, out.toolCalls))
@@ -808,15 +839,27 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		_ = resp.Body.Close()
 
 		var calls []toolCall
-		if webTools && round < maxToolRounds {
+		if webTools && round < s.toolRoundCap() {
 			calls = toolCallsFromChoice(choiceFromData(data))
 			normalizeToolCallIDs(calls)
 			calls = dropBrokenCalls(calls)
 		}
 		if len(calls) > 0 {
 			messages = append(messages, assistantToolMessage(choiceContent(choiceFromData(data)), calls))
-			messages = s.appendToolResults(r, calls, messages)
+			if !sseMode {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("X-Accel-Buffering", "no")
+				w.WriteHeader(http.StatusOK)
+				sseMode = true
+			}
+			messages = s.runToolCalls(w, r, calls, messages)
 			continue
+		}
+
+		if sseMode {
+			writeSSEAnswer(w, data)
+			return
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -824,6 +867,33 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(data)
 		return
 	}
+}
+
+// writeSSEAnswer turns a plain-JSON engine answer into the SSE deltas the
+// browser parser expects: reasoning first, then content, then usage. It is
+// used when a JSON-answering engine needed tool rounds, because by then the
+// response has already switched to event-stream.
+func writeSSEAnswer(w http.ResponseWriter, data map[string]any) {
+	choice := choiceFromData(data)
+	msg, _ := choice["message"].(map[string]any)
+	delta := map[string]any{}
+	for _, key := range []string{"reasoning_content", "reasoning", "thinking"} {
+		if v, ok := msg[key].(string); ok && v != "" {
+			delta["reasoning_content"] = v
+			break
+		}
+	}
+	if v, ok := msg["content"].(string); ok && v != "" {
+		delta["content"] = v
+	}
+	event := map[string]any{"choices": []map[string]any{{"delta": delta}}}
+	if u, ok := data["usage"]; ok && u != nil {
+		event["usage"] = u
+	}
+	if b, err := json.Marshal(event); err == nil {
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+	}
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 }
 
 // streamResult is what the proxy collects from one engine stream.

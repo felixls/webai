@@ -15,6 +15,18 @@ import (
 // maxToolRounds caps how many tool-call rounds one chat request may run.
 const maxToolRounds = 5
 
+// maxToolRoundsPybox is the cap when the code interpreter is enabled: data
+// analysis needs more iterate-on-errors rounds than plain web search.
+const maxToolRoundsPybox = 8
+
+// toolRoundCap returns the round cap for the server configuration.
+func (s *server) toolRoundCap() int {
+	if strings.TrimSpace(s.cfg.PyBoxURL) != "" {
+		return maxToolRoundsPybox
+	}
+	return maxToolRounds
+}
+
 // maxFetchChars truncates web_fetch results so one page cannot blow up the
 // engine context.
 const maxFetchChars = 12000
@@ -36,8 +48,15 @@ type toolCall struct {
 }
 
 // webToolDefs are the OpenAI-format tool definitions offered to the engine.
+// withPybox appends the code interpreter tools when the sandbox is on.
 func webToolDefs() []map[string]any {
-	return []map[string]any{
+	return webToolDefsFor(true)
+}
+
+// webToolDefsFor builds the tool list; withPybox toggles the code
+// interpreter tools, which only make sense when pybox is configured.
+func webToolDefsFor(withPybox bool) []map[string]any {
+	defs := []map[string]any{
 		{
 			"type": "function",
 			"function": map[string]any{
@@ -115,6 +134,56 @@ func webToolDefs() []map[string]any {
 			},
 		},
 	}
+	if withPybox {
+		defs = append(defs, pyboxToolDefs()...)
+	}
+	return defs
+}
+
+// pyboxToolDefs are the code interpreter tools: run_python executes code in
+// the sandbox with the conversation files mounted, list_files inspects them.
+func pyboxToolDefs() []map[string]any {
+	return []map[string]any{
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "run_python",
+				"description": "Execute Python code in a sandbox (pandas, matplotlib, openpyxl, pdfplumber available). All files attached to the conversation are mounted in the working directory — use list_files first to see them. Save charts as PNG (plt.savefig) and results as CSV/XLSX so the user gets downloadable files; the produced files appear as download cards under the answer. stdout is returned truncated.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"code":  map[string]any{"type": "string", "description": "Python code to run; the working directory holds the attached files"},
+						"files": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional subset of file IDs to mount; omit to mount all conversation files"},
+					},
+					"required": []string{"code"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "list_files",
+				"description": "List the files attached to this conversation (name, type, size) with a schema/preview for the tabular ones, so you can plan run_python calls without executing code.",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{},
+				},
+			},
+		},
+	}
+}
+
+// chatHint is the trailing system message of a tool-loop request: the fence
+// conventions plus, when the sandbox is on and files are attached, the list
+// of conversation files the code interpreter can use.
+func (s *server) chatHint(r *http.Request) string {
+	hint := widgetHint
+	if strings.TrimSpace(s.cfg.PyBoxURL) != "" {
+		if files := sessionFilesText(s.files.list(r.Header.Get("X-Session-Id"))); files != "" {
+			hint += "\n\n" + files + "Use the run_python tool for cleaning, statistics and charts on these files when the user asks for analysis."
+		}
+	}
+	return hint
 }
 
 // mementoToolDefs are the OpenAI-format definitions of the five Memento
@@ -260,9 +329,10 @@ func toolArgs(c toolCall) map[string]any {
 	return args
 }
 
-// runToolCalls executes the calls and returns the extended message list. On
-// the streaming path it also emits synthetic "tool" SSE events so the UI can
-// show what the model is doing.
+// runToolCalls executes the calls and returns the extended message list.
+// It emits synthetic "tool" SSE events (the response is an event stream by
+// the time the loop runs tool rounds) so the UI can show what the model is
+// doing.
 func (s *server) runToolCalls(w http.ResponseWriter, r *http.Request, calls []toolCall, messages []any) []any {
 	rc := http.NewResponseController(w)
 	emit := func(tool map[string]any) {
@@ -270,7 +340,7 @@ func (s *server) runToolCalls(w http.ResponseWriter, r *http.Request, calls []to
 		if err != nil {
 			return
 		}
-		_, _ = w.Write(append(b, '\n', '\n'))
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
 		_ = rc.Flush()
 	}
 	for _, c := range calls {
@@ -287,25 +357,16 @@ func (s *server) runToolCalls(w http.ResponseWriter, r *http.Request, calls []to
 	return messages
 }
 
-// appendToolResults is runToolCalls without the UI events, for engines that
-// answer with plain JSON.
-func (s *server) appendToolResults(r *http.Request, calls []toolCall, messages []any) []any {
-	for _, c := range calls {
-		messages = append(messages, map[string]any{
-			"role":         "tool",
-			"tool_call_id": c.id,
-			"content":      trimToolResult(s.runTool(r, c.name, toolArgs(c))),
-		})
-	}
-	return messages
-}
-
 func (s *server) runTool(r *http.Request, name string, args map[string]any) string {
 	switch name {
 	case "web_search":
 		return s.webSearch(r, args)
 	case "web_fetch":
 		return s.webFetch(r, args)
+	case "run_python":
+		return s.runPythonTool(r, args)
+	case "list_files":
+		return s.listFilesTool(r, args)
 	case "stock_chart":
 		return s.stockTool(r, args)
 	case "weather_forecast":
@@ -484,13 +545,18 @@ func formatMementoMutation(res any) string {
 }
 
 // postSearchAPI calls the agent-search service, the same backend the pi
-// web-search and web-fetch tools use.
+// web-search and web-fetch tools use. The Ctx variant lets the research
+// goroutine (detached from any request) share the same code.
 func (s *server) postSearchAPI(r *http.Request, path string, payload map[string]any, timeout time.Duration) (map[string]any, error) {
+	return s.postSearchAPICtx(r.Context(), path, payload, timeout)
+}
+
+func (s *server) postSearchAPICtx(ctx context.Context, path string, payload map[string]any, timeout time.Duration) (map[string]any, error) {
 	base := strings.TrimRight(strings.TrimSpace(s.cfg.SearchURL), "/")
 	if base == "" {
 		return nil, fmt.Errorf("search API not configured")
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	body, err := json.Marshal(payload)
 	if err != nil {

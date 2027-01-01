@@ -297,6 +297,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 }
 
 .tool-status { flex-shrink: 0; }
+.tool-status.err { color: var(--danger, #e5484d); }
 
 /* ------------------------------------------------------- stock charts */
 
@@ -1297,6 +1298,114 @@ body.stock-expanded { overflow: hidden; }
   color: var(--danger);
   font-size: 0.875rem;
 }
+
+/* produced files (code interpreter output) */
+
+.produced-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 8px;
+}
+
+.produced-card {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  text-decoration: none;
+  max-width: 220px;
+}
+.produced-card:hover { border-color: var(--accent); }
+.produced-name {
+  font-size: 0.8125rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.produced-size { font-size: 0.6875rem; color: var(--text-muted); }
+
+.produced-img {
+  width: 140px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  cursor: zoom-in;
+}
+
+/* deep research job card */
+
+.research-card {
+  margin: 4px 0 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+.research-card.error { border-color: var(--danger, #e5484d); }
+
+.research-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.875rem;
+  color: var(--text);
+}
+
+.research-spin {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  border: 2px solid var(--text-muted);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: research-rotate 0.9s linear infinite;
+}
+.research-card.error .research-spin { animation: none; border-color: var(--danger, #e5484d); }
+
+@keyframes research-rotate { to { transform: rotate(360deg); } }
+
+.research-steps {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+}
+
+.research-err { margin-top: 6px; font-size: 0.8125rem; color: var(--danger, #e5484d); }
+
+/* deep research toggle button */
+
+#deep-research.active {
+  background: var(--surface-2);
+  color: var(--accent);
+}
+
+#deep-research[hidden] { display: none; }
+
+/* data file chips in the attachment strip */
+
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--surface-2);
+  font-size: 0.8125rem;
+  color: var(--text);
+  max-width: 220px;
+}
+.file-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-chip-size { color: var(--text-muted); font-size: 0.6875rem; flex-shrink: 0; }
+.file-chip .rm { position: static; }
 
 /* composer styles live in composer.css */
 
