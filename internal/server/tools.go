@@ -148,7 +148,7 @@ func pyboxToolDefs() []map[string]any {
 			"type": "function",
 			"function": map[string]any{
 				"name":        "run_python",
-				"description": "Execute Python code in a sandbox (pandas, matplotlib, openpyxl, pdfplumber available). All files attached to the conversation are mounted in the working directory — use list_files first to see them. Save charts as PNG (plt.savefig) and results as CSV/XLSX so the user gets downloadable files; the produced files appear as download cards under the answer. stdout is returned truncated. For pure SVG artwork, write a fenced svg block in the answer instead of running code.",
+				"description": "Execute Python code in a sandbox (pandas, matplotlib, openpyxl, pdfplumber, reportlab, fpdf2 available). All files attached to the conversation are mounted in the working directory — use list_files first to see them. Save charts as PNG (plt.savefig) and results as CSV/XLSX so the user gets downloadable files; the produced files appear as download cards under the answer. For text/PDF documents use reportlab (or fpdf2) — never hand-roll raw PDF syntax; matplotlib PdfPages is for chart pages only. stdout is returned truncated. For pure SVG artwork, write a fenced svg block in the answer instead of running code.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{

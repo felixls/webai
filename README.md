@@ -221,7 +221,7 @@ With a local Python 3.13+: install the libraries the sandbox offers, then
 start `server.py`:
 
 ```sh
-python3 -m pip install pandas openpyxl xlrd matplotlib pyarrow pdfplumber pypdf python-docx pycairo opencv-python-headless pypotrace vtracer
+python3 -m pip install pandas openpyxl xlrd matplotlib pyarrow pdfplumber pypdf python-docx pycairo opencv-python-headless pypotrace vtracer reportlab fpdf2
 python3 services/pybox/server.py          # listens on :8091
 ```
 
