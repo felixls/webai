@@ -49,7 +49,7 @@ function uid() {
 // ---------------------------------------------------------------- state
 
 const settings = Object.assign(
-  { engineUrl: "", apiKey: "", model: "", systemPrompt: "", temperature: "", maxTokens: "", thinking: "", webTools: true, theme: "dark", speak: false, ttsEngine: "browser", ttsKey: "", ttsVoice: "", sttEngine: "browser", sttUrl: "" },
+  { engineUrl: "", apiKey: "", model: "", systemPrompt: "", temperature: "", maxTokens: "", thinking: "", webTools: true, theme: "dark", speak: false, ttsEngine: "browser", ttsKey: "", ttsVoice: "", sttEngine: "browser", sttUrl: "", mementoKey: "" },
   store.get("webai.settings", {})
 );
 let convos = store.get("webai.convos", []);
@@ -439,6 +439,7 @@ function engineHeaders() {
   const h = {};
   if (settings.engineUrl) h["X-Engine-Url"] = settings.engineUrl;
   if (settings.apiKey) h["X-Engine-Key"] = settings.apiKey;
+  if (settings.mementoKey) h["X-Memento-Key"] = settings.mementoKey;
   if (settings.webTools !== false && hasSearch) h["X-Web-Tools"] = "1";
   return h;
 }
@@ -1330,7 +1331,7 @@ function messageView(m) {
 
 function toolDetail(a) {
   const args = a.args || {};
-  const q = String(args.query || args.url || args.ticker || args.place || "");
+  const q = String(args.query || args.question || args.instruction || args.content || args.path || args.url || args.ticker || args.place || "");
   return q.length > 70 ? q.slice(0, 67) + "..." : q;
 }
 
@@ -1352,6 +1353,11 @@ function toolActivity(m) {
       a.name === "stock_chart" ? "chart" :
       a.name === "weather_forecast" ? "weather" :
       a.name === "product_search" ? "products" :
+      a.name === "memory_query" ? "memory" :
+      a.name === "memory_search" ? "memory" :
+      a.name === "memory_get" ? "memory" :
+      a.name === "memory_add" ? "memory+" :
+      a.name === "memory_update" ? "memory~" :
       a.name;
 
     const detail = document.createElement("span");
@@ -5517,6 +5523,7 @@ $("#open-settings").addEventListener("click", () => {
   $("#set-tts-voice").value = settings.ttsVoice || "";
   $("#set-stt-engine").value = settings.sttEngine === "wyoming" ? "wyoming" : "browser";
   $("#set-stt-url").value = settings.sttUrl || "";
+  $("#set-memento-key").value = settings.mementoKey || "";
   updateTtsKeyState();
   updateSttUrlState();
   settingsDialog.showModal();
@@ -5633,6 +5640,7 @@ settingsDialog.addEventListener("close", () => {
   settings.ttsVoice = $("#set-tts-voice").value.trim();
   settings.sttEngine = $("#set-stt-engine").value === "wyoming" ? "wyoming" : "browser";
   settings.sttUrl = $("#set-stt-url").value.trim();
+  settings.mementoKey = $("#set-memento-key").value.trim();
   updateMicState();
   const tsel = $("#set-thinking");
   const ttext = $("#set-thinking-text");
@@ -5905,6 +5913,10 @@ function init() {
   loadModels();
   loadCaps();
   importFromUrl(); // #cfg=... from a shared QR opens the key dialog
+  if (location.hash === "#settings" || location.hash === "#settings-all") $("#open-settings").click(); // dev shortcut
+  if (location.hash === "#settings-all") {
+    document.querySelectorAll("#settings-dialog details").forEach((d) => { d.open = true; });
+  }
 
   // keep the composer visible when Chrome resizes the viewport
   // (pull-to-refresh, URL bar show/hide, keyboard, etc.)

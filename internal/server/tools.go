@@ -19,6 +19,15 @@ const maxToolRounds = 5
 // engine context.
 const maxFetchChars = 12000
 
+// Memento timeouts: the deterministic endpoints (search, get, add, update)
+// answer fast — add and update only enqueue — so a short timeout suffices.
+// memory_query is LLM-backed (it synthesizes an answer from full concept
+// content) and can take minutes on slow inference, so it gets a long one.
+const (
+	mementoTimeout      = 30 * time.Second
+	mementoQueryTimeout = 5 * time.Minute
+)
+
 // toolCall is a function call accumulated from streamed deltas.
 type toolCall struct {
 	id   string
@@ -102,6 +111,88 @@ func webToolDefs() []map[string]any {
 						"url": map[string]any{"type": "string", "description": "URL to fetch"},
 					},
 					"required": []string{"url"},
+				},
+			},
+		},
+	}
+}
+
+// mementoToolDefs are the OpenAI-format definitions of the five Memento
+// memory tools, offered alongside the web tools only when MEMENTO_URL is
+// configured. They mirror pi-memento-extension: one small tool per
+// /api/v1/memory endpoint, with genuinely required fields.
+func mementoToolDefs() []map[string]any {
+	return []map[string]any{
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "memory_query",
+				"description": "Ask the Memento knowledge base a question and get an LLM-synthesized answer that reads full concept content. This is the default tool for retrieving, reading or summarizing stored knowledge; it may take a while. For raw keyword hits use memory_search.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"question": map[string]any{"type": "string", "description": "The question to answer from stored knowledge"},
+					},
+					"required": []string{"question"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "memory_search",
+				"description": "Fast deterministic search over the Memento knowledge base (no LLM). Returns ranked concept hits (title/path/snippet) as JSON, not full content. Use it for cheap discovery or locating concept paths, then pass a hit's path to memory_get. An empty query lists all concepts.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{"type": "string", "description": "Keyword query; empty for browse mode"},
+						"type":  map[string]any{"type": "string", "description": "Filter by concept type (case-insensitive)"},
+						"tag":   map[string]any{"type": "string", "description": "Comma-separated tag filter, e.g. 'config,go'"},
+						"limit": map[string]any{"type": "integer", "description": "Maximum hits to return (default 20)"},
+					},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "memory_get",
+				"description": "Read the full content of one Memento concept by its bundle path — the 'path' value in memory_search hits (e.g. /profiles/felixls.md). Returns the concept's markdown including frontmatter. Deterministic, no LLM: use memory_search to find a path first.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"path": map[string]any{"type": "string", "description": "Bundle-relative concept path, e.g. '/profiles/felixls.md'"},
+					},
+					"required": []string{"path"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "memory_add",
+				"description": "Persist new knowledge to the Memento KB — a fact, decision, preference or documentation. Stored asynchronously: queued and applied by a background worker after the queue idles (~10 minutes), so the response confirms only queuing — do not re-query or verify right after.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"content":        map[string]any{"type": "string", "description": "The knowledge to persist"},
+						"suggested_path": map[string]any{"type": "string", "description": "Optional suggested bundle-relative path, e.g. '/decisions/deploy-on-fridays.md'"},
+					},
+					"required": []string{"content"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "memory_update",
+				"description": "Update existing knowledge in the Memento KB when facts change or need correction. Stored asynchronously: queued and applied by a background worker (~10 minutes), so the response confirms only queuing — do not re-query or verify right after.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"instruction": map[string]any{"type": "string", "description": "What to update and how"},
+					},
+					"required": []string{"instruction"},
 				},
 			},
 		},
@@ -221,9 +312,175 @@ func (s *server) runTool(r *http.Request, name string, args map[string]any) stri
 		return s.weatherTool(r, args)
 	case "product_search":
 		return s.productTool(r, args)
+	case "memory_query", "memory_search", "memory_get", "memory_add", "memory_update":
+		return s.memoryTool(r, name, args)
 	default:
 		return "error: unknown tool " + name
 	}
+}
+
+// postMemento calls a Memento memory endpoint (/api/v1/memory/<op>) on the
+// resolved target and returns the decoded JSON response (an object or,
+// for /search, an array of hits).
+func (s *server) postMemento(r *http.Request, t mementoTarget, op string, payload map[string]any, timeout time.Duration) (any, error) {
+	base := strings.TrimRight(strings.TrimSpace(t.base), "/")
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/memory/"+op, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	setAuth(req, t.apiKey)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("memento %s: %s: %s", op, resp.Status, strings.TrimSpace(string(b)))
+	}
+	var out any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// memoryTool executes one of the five memory tools. memory_query is the
+// LLM-backed endpoint and may take minutes; the rest are deterministic and
+// fast (add/update only enqueue). The URL is backend config; the key comes
+// only from the browser's X-Memento-Key header.
+func (s *server) memoryTool(r *http.Request, name string, args map[string]any) string {
+	mem := s.resolveMemento(r)
+	if mem.apiKey == "" {
+		return "error: memento API key not configured — set it in Settings (the browser sends X-Memento-Key)"
+	}
+	if strings.TrimSpace(mem.base) == "" {
+		return "error: memento URL not configured — set -memento / MEMENTO_URL on the server"
+	}
+	switch name {
+	case "memory_query":
+		q, _ := args["question"].(string)
+		if strings.TrimSpace(q) == "" {
+			return "error: missing question"
+		}
+		res, err := s.postMemento(r, mem, "query", map[string]any{"question": q}, mementoQueryTimeout)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		return formatMementoQuery(res)
+	case "memory_search":
+		payload := map[string]any{"query": ""}
+		if q, _ := args["query"].(string); q != "" {
+			payload["query"] = q
+		}
+		if t, _ := args["type"].(string); t != "" {
+			payload["type"] = t
+		}
+		if tag, _ := args["tag"].(string); tag != "" {
+			payload["tag"] = tag
+		}
+		if n, ok := args["limit"].(float64); ok && n > 0 {
+			payload["limit"] = int(n)
+		}
+		res, err := s.postMemento(r, mem, "search", payload, mementoTimeout)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		b, err := json.Marshal(res)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		return string(b)
+	case "memory_get":
+		path, _ := args["path"].(string)
+		if strings.TrimSpace(path) == "" {
+			return "error: missing path"
+		}
+		res, err := s.postMemento(r, mem, "get", map[string]any{"path": path}, mementoTimeout)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		m, _ := res.(map[string]any)
+		if content, _ := m["content"].(string); content != "" {
+			return content
+		}
+		return "(empty concept)"
+	case "memory_add":
+		content, _ := args["content"].(string)
+		if strings.TrimSpace(content) == "" {
+			return "error: missing content"
+		}
+		payload := map[string]any{"content": content}
+		if p, _ := args["suggested_path"].(string); p != "" {
+			payload["suggested_path"] = p
+		}
+		res, err := s.postMemento(r, mem, "add", payload, mementoTimeout)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		return formatMementoMutation(res)
+	case "memory_update":
+		instruction, _ := args["instruction"].(string)
+		if strings.TrimSpace(instruction) == "" {
+			return "error: missing instruction"
+		}
+		res, err := s.postMemento(r, mem, "update", map[string]any{"instruction": instruction}, mementoTimeout)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		return formatMementoMutation(res)
+	}
+	return "error: unknown tool " + name
+}
+
+// formatMementoQuery formats the /query envelope (answer + optional stored
+// concept paths).
+func formatMementoQuery(res any) string {
+	m, _ := res.(map[string]any)
+	answer, _ := m["answer"].(string)
+	parts := []string{answer}
+	if stored, ok := m["stored"].([]any); ok && len(stored) > 0 {
+		lines := make([]string, 0, len(stored))
+		for _, p := range stored {
+			lines = append(lines, fmt.Sprint(p))
+		}
+		parts = append(parts, "Stored:\n"+strings.Join(lines, "\n"))
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// formatMementoMutation formats the /add and /update envelopes. Mutations
+// are async: the server queues them and returns {queued, queue_id, pending},
+// so the tool text says so explicitly — the model must not re-query right
+// after.
+func formatMementoMutation(res any) string {
+	m, _ := res.(map[string]any)
+	if queued, _ := m["queued"].(bool); queued {
+		id, _ := m["queue_id"].(string)
+		pending := 1
+		if p, ok := m["pending"].(float64); ok && p > 0 {
+			pending = int(p)
+		}
+		return fmt.Sprintf("Queued. The memory will be stored by a background worker after the queue idles (~10 minutes) — "+
+			"it is NOT visible yet (queue id: %s, %d pending). "+
+			"Do not re-query or verify it; mention to the user that it will be stored soon.", id, pending)
+	}
+	summary, _ := m["summary"].(string)
+	if files, ok := m["files_changed"].([]any); ok && len(files) > 0 {
+		lines := make([]string, 0, len(files))
+		for _, f := range files {
+			lines = append(lines, fmt.Sprint(f))
+		}
+		return summary + "\n\nChanged:\n" + strings.Join(lines, "\n")
+	}
+	return summary
 }
 
 // postSearchAPI calls the agent-search service, the same backend the pi

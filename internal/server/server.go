@@ -141,6 +141,22 @@ func normalizeEngine(base, key string) (engineTarget, error) {
 	return engineTarget{base: strings.TrimRight(u.String(), "/"), apiKey: key}, nil
 }
 
+// mementoTarget is a resolved Memento endpoint: base URL plus the API key.
+type mementoTarget struct {
+	base   string
+	apiKey string
+}
+
+// resolveMemento picks the Memento endpoint for one request: the URL is
+// backend config (-memento / MEMENTO_URL), the API key comes only from the
+// browser's X-Memento-Key header (a frontend setting, kept in localStorage).
+func (s *server) resolveMemento(r *http.Request) mementoTarget {
+	return mementoTarget{
+		base:   s.cfg.MementoURL,
+		apiKey: strings.TrimSpace(r.Header.Get("X-Memento-Key")),
+	}
+}
+
 func setAuth(req *http.Request, key string) {
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
@@ -700,7 +716,15 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// again, until the engine produces a final answer.
 	for round := 0; ; round++ {
 		if webTools {
-			body["tools"] = webToolDefs()
+			tools := webToolDefs()
+			// The memory tools need both a URL and an API key: without
+			// either, every call would fail, so they stay hidden until the
+			// server has a URL (-memento / MEMENTO_URL) and the browser
+			// sends a key (X-Memento-Key — a frontend setting).
+			if mem := s.resolveMemento(r); mem.base != "" && mem.apiKey != "" {
+				tools = append(tools, mementoToolDefs()...)
+			}
+			body["tools"] = tools
 			// The engine only sees the fence conventions through the tool
 			// definitions; append the hint as the last message as well, since
 			// trailing instructions land more reliably in the prompt. This is

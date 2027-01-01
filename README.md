@@ -94,6 +94,7 @@ flag-free.
 | `-tts` | `WEBAI_TTS_URL` | empty | kokoro TTS base URL used for read-aloud responses |
 | `-tts-key` | `WEBAI_TTS_KEY` | empty | API key for the kokoro TTS server |
 | `-stt` | `WEBAI_STT_URL` | empty | wyoming STT server `host:port` used for speech-to-text |
+| `-memento` | `MEMENTO_URL` | empty | memento memory API base URL used by the memory tools; empty disables them |
 
 ## API key
 
@@ -172,6 +173,26 @@ synthetic `{"tool": ...}` SSE events are emitted so the UI can show
 `search "..." ok` rows above the answer. Tool exchanges are kept in the
 conversation history, so follow-up questions do not re-search. Engines whose
 chat template does not support tools: turn the toggle off.
+
+### Memory tools (Memento)
+
+The Memento **URL is backend config** (`-memento` / `MEMENTO_URL`; empty
+disables the memory tools), while the **API key is a frontend setting**: the
+browser sends it as an `X-Memento-Key` header (Settings dialog, kept in
+localStorage) — there is no server-side default for it. The five memory
+tools join the same loop once the server has a URL and the browser sent an
+API key:
+
+- `memory_query` — LLM-synthesized answer from the knowledge base (reads
+  full concept content; slower than the rest, so it gets a 5-minute timeout)
+- `memory_search` — fast deterministic keyword/semantic search; returns
+  ranked hits (title/path/snippet), not full content
+- `memory_get` — full content of one concept by its bundle path
+- `memory_add` / `memory_update` — persist/patch knowledge; queued and
+  applied by a background worker (~10 minutes), so the tool text says the
+  change is not visible yet
+
+Without a key in the browser the model never sees them.
 
 ## What you get
 

@@ -20,12 +20,13 @@ const (
 	DefaultOpenMeteoURL   = "https://api.open-meteo.com/v1/forecast"
 	DefaultAirURL         = "https://air-quality-api.open-meteo.com/v1/air-quality"
 	DefaultSWPCURL        = "https://services.swpc.noaa.gov/products"
-	DefaultProductShops   = "amazon.de,amazon.it,ebay.ie,idealo.eu"
+	DefaultProductShops   = "amazon.co.uk,amazon.de,amazon.it,ebay.ie,idealo.eu"
 	DefaultMealURL        = "https://www.themealdb.com/api/json/v1/1"
 	DefaultWikiURL        = "https://en.wikipedia.org/api/rest_v1"
 	DefaultOpenLibraryURL = "https://openlibrary.org"
 	DefaultTvmazeURL      = "https://www.tvmaze.com"
 	DefaultCoverURL       = "https://covers.openlibrary.org/b/id"
+	DefaultMementoURL     = ""
 )
 
 // Config is the runtime configuration; every field maps to a flag with an
@@ -50,6 +51,7 @@ type Config struct {
 	OpenLibraryURL string
 	TvmazeURL      string
 	CoverURL       string
+	MementoURL     string
 }
 
 // EnvOr returns the env var when set, else the default.
@@ -82,4 +84,5 @@ func RegisterFlags(cfg *Config) {
 	flag.StringVar(&cfg.OpenLibraryURL, "open-library", EnvOr("WEBAI_OPENLIBRARY_URL", DefaultOpenLibraryURL), "open library base URL used by the media widget")
 	flag.StringVar(&cfg.TvmazeURL, "tvmaze", EnvOr("WEBAI_TVMAZE_URL", DefaultTvmazeURL), "tvmaze base URL used by the media widget")
 	flag.StringVar(&cfg.CoverURL, "cover", EnvOr("WEBAI_COVER_URL", DefaultCoverURL), "open library covers base URL used by the media widget")
+	flag.StringVar(&cfg.MementoURL, "memento", EnvOr("MEMENTO_URL", DefaultMementoURL), "memento memory API base URL used by the memory tools; the API key is sent per request by the browser (X-Memento-Key)")
 }

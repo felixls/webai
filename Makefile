@@ -27,8 +27,8 @@ watch: ## Hot-reload dev server (air)
 	$(GOBIN)/air
 
 .PHONY: test
-test: ## Run unit tests
-	go test ./...
+test: ## Run unit tests (TEST="-run X -v" to filter/verbose)
+	go test ./... $(TEST)
 
 .PHONY: lint
 lint: ## Run golangci-lint
