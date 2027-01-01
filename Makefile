@@ -42,6 +42,13 @@ fmt: ## Apply the golangci-lint formatters (gci, gofmt, gofumpt, goimports)
 tidy: ## Run go mod tidy
 	go mod tidy
 
+.PHONY: icons
+icons: ## Rasterise web/favicon.svg into the PNG icons the manifest needs
+	rsvg-convert -w 32  -h 32  -o web/favicon-32x32.png   web/favicon.svg
+	rsvg-convert -w 180 -h 180 -o web/apple-touch-icon.png web/favicon.svg
+	rsvg-convert -w 192 -h 192 -o web/icon-192x192.png    web/favicon.svg
+	rsvg-convert -w 512 -h 512 -o web/icon-512x512.png    web/favicon.svg
+
 .PHONY: js
 js: ## Syntax-check the browser JavaScript
 	node --check web/app.js

@@ -10,7 +10,9 @@
 <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
 <title>WebAI</title>
 <link rel="stylesheet" href="style.css">
-<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
+<link rel="icon" href="/favicon-32x32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 </head>
 <body>
 <div id="app">
@@ -29,7 +31,7 @@
   <main id="main">
     <header id="topbar">
       <button id="open-sidebar" class="icon-btn" title="Chats" aria-label="Chats">&#9776;</button>
-      <div class="brand"><img src="favicon.svg" alt="" width="20" height="20">WebAI</div>
+      <div class="brand"><img src="/favicon.svg" alt="" width="20" height="20">WebAI</div>
       <button id="toggle-fullscreen" class="icon-btn" title="Fullscreen" aria-label="Toggle fullscreen">&#x26F6;</button>
     </header>
     <section id="chat" aria-live="polite"></section>
