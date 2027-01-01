@@ -53,6 +53,10 @@ icons: ## Rasterise web/favicon.svg into the PNG icons the manifest needs
 js: ## Syntax-check the browser JavaScript
 	node --check web/app.js
 
+.PHONY: pybox-build
+pybox-build: ## Build the pybox sandbox image
+	podman build -t pybox -f services/pybox/Containerfile .
+
 .PHONY: pybox-check
 pybox-check: ## Smoke-test services/pybox/server.py on a spare port
 	python3 scripts/pybox-check.py

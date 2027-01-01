@@ -64,7 +64,8 @@ let hasPybox = false;
 let sessionId = store.get("webai.sessionId", null) || uid();
 store.set("webai.sessionId", sessionId);
 // deepResearch: when on, send posts /api/research instead of /api/chat.
-let deepResearch = settings.deepResearch === true;
+// Stored per conversation (convo.deepResearch); a new chat starts with it off.
+let deepResearch = false;
 let currentId = store.get("webai.currentId", null);
 // Narrations are cached per message uid so a rewritten answer is only asked
 // for once. Bump the version when the rewrite changes: older entries were
@@ -442,6 +443,14 @@ function ensureConvo() {
   currentId = convo.id;
   renderSidebar();
   return convo;
+}
+
+// syncDeepFromConvo restores the deep-research toggle for the open
+// conversation; no open conversation (new chat) means off.
+function syncDeepFromConvo() {
+  const c = currentConvo();
+  deepResearch = c ? c.deepResearch === true : false;
+  syncDeepBtn();
 }
 
 function engineHeaders() {
@@ -1343,6 +1352,7 @@ function renderSidebar() {
     open.addEventListener("click", () => {
       currentId = c.id;
       persist();
+      syncDeepFromConvo();
       renderSidebar();
       renderChat();
       closeSidebar();
@@ -1357,6 +1367,7 @@ function renderSidebar() {
       convos = convos.filter((x) => x.id !== c.id);
       if (currentId === c.id) currentId = convos.length ? convos[0].id : null;
       persist();
+      syncDeepFromConvo();
       renderSidebar();
       renderChat();
     });
@@ -5465,6 +5476,7 @@ function deleteMessage(convo, idx) {
     touchConvo(convo);
   }
   persist();
+  syncDeepFromConvo();
   renderSidebar();
   renderChat();
 }
@@ -5819,6 +5831,8 @@ $("#input").addEventListener("keydown", (e) => {
 
 $("#new-chat").addEventListener("click", () => {
   currentId = null;
+  deepResearch = false;
+  syncDeepBtn();
   renderSidebar();
   renderChat();
   closeSidebar();
@@ -6181,8 +6195,8 @@ function syncDeepBtn() {
 }
 $("#deep-research").addEventListener("click", () => {
   deepResearch = !deepResearch;
-  settings.deepResearch = deepResearch;
-  saveSettings();
+  const c = currentConvo();
+  if (c) { c.deepResearch = deepResearch; persist(); }
   syncDeepBtn();
   $("#input").focus();
 });

@@ -30,9 +30,15 @@ MAX_CONCURRENCY = int(os.environ.get("PYBOX_MAX_CONCURRENCY", "4"))
 _sem = threading.Semaphore(MAX_CONCURRENCY)
 
 
+def _sha(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
 def _run(code, files, timeout):
     workdir = tempfile.mkdtemp(prefix="pybox-")
     try:
+        input_hashes = {}
         for f in files or []:
             name = os.path.basename(str(f.get("name", "file.bin")))
             if not name:
@@ -42,6 +48,7 @@ def _run(code, files, timeout):
                 raw = base64.b64decode(data, validate=False)
             except Exception:
                 raw = b""
+            input_hashes[name] = _sha(raw)
             with open(os.path.join(workdir, name), "wb") as fh:
                 fh.write(raw)
 
@@ -80,30 +87,34 @@ def _run(code, files, timeout):
                 "duration": 0.0,
             }
 
-        # Collect everything the run wrote, skipping the inputs we mounted.
-        input_names = {
-            os.path.basename(str((f or {}).get("name", ""))) for f in (files or [])
-        }
+        # Collect everything the run wrote. A file we mounted as input only
+        # counts as unchanged if its bytes are identical; a rewritten input
+        # (e.g. load_workbook + save under the same name) counts as produced
+        # so the chat gets a fresh download card for it.
         produced = []
         for root, _dirs, names in os.walk(workdir):
             for name in sorted(names):
-                if name in input_names or name == ".py":
+                if name == ".py":
                     continue
                 path = os.path.join(root, name)
                 if os.path.getsize(path) > MAX_FILE_BYTES:
                     continue
                 if len(produced) >= MAX_FILES:
                     break
+                with open(path, "rb") as fh:
+                    raw = fh.read()
+                base = os.path.basename(name)
+                if base in input_hashes and input_hashes[base] == _sha(raw):
+                    continue
                 rel = os.path.relpath(path, workdir)
                 mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
-                with open(path, "rb") as fh:
-                    produced.append(
-                        {
-                            "name": rel,
-                            "mime": mime,
-                            "data_b64": base64.b64encode(fh.read()).decode("ascii"),
-                        }
-                    )
+                produced.append(
+                    {
+                        "name": rel,
+                        "mime": mime,
+                        "data_b64": base64.b64encode(raw).decode("ascii"),
+                    }
+                )
         return {
             "stdout": stdout,
             "stderr": stderr,
