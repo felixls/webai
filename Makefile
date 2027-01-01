@@ -57,6 +57,11 @@ js: ## Syntax-check the browser JavaScript
 pybox-build: ## Build the pybox sandbox image
 	podman build -t pybox -f services/pybox/Containerfile .
 
+.PHONY: pybox-run
+pybox-run: ## Run the pybox container in the background (restart always)
+	podman rm -f pybox 2>/dev/null || true
+	podman run -d --name pybox --restart always -p 8091:8091 pybox
+
 .PHONY: pybox-check
 pybox-check: ## Smoke-test services/pybox/server.py on a spare port
 	python3 scripts/pybox-check.py
