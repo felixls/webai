@@ -40,6 +40,147 @@ const store = {
   },
 };
 
+// ---------------------------------------------------------------- file cache
+
+// Produced files (run_python output) live in the server's in-memory store
+// and vanish on restart, but the conversations that reference them persist
+// in localStorage. Mirror every produced file into IndexedDB on first sight
+// so its download card keeps working across reloads and restarts; the
+// server endpoint stays the fallback.
+const FILE_CACHE_MAX = 100; // keep in step with the server's per-session store
+
+const fileCache = {
+  db: null,
+  urls: new Map(), // file id -> object URL, created once per cached file
+
+  open() {
+    if (this.db) return Promise.resolve(this.db);
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open("webai.files", 1);
+      req.onupgradeneeded = () => req.result.createObjectStore("files");
+      req.onsuccess = () => {
+        this.db = req.result;
+        resolve(this.db);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  },
+
+  async get(id) {
+    try {
+      const db = await this.open();
+      return await new Promise((resolve) => {
+        const req = db.transaction("files").objectStore("files").get(id);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      });
+    } catch {
+      return null;
+    }
+  },
+
+  async put(id, rec) {
+    try {
+      const db = await this.open();
+      await new Promise((resolve) => {
+        const tx = db.transaction("files", "readwrite");
+        tx.objectStore("files").put(rec, id);
+        tx.oncomplete = tx.onerror = () => resolve();
+      });
+      this.prune();
+    } catch {
+      // private mode or quota trouble; the server copy still serves
+    }
+  },
+
+  // Removes files whose messages are gone (thread or message deleted).
+  delMany(ids) {
+    for (const id of ids) {
+      const u = this.urls.get(id);
+      if (u) {
+        URL.revokeObjectURL(u);
+        this.urls.delete(id);
+      }
+    }
+    if (!ids.size) return;
+    (async () => {
+      try {
+        const db = await this.open();
+        const tx = db.transaction("files", "readwrite");
+        for (const id of ids) tx.objectStore("files").delete(id);
+      } catch {
+        // best effort; the LRU prune catches stragglers
+      }
+    })();
+  },
+
+  // Drops the oldest entries beyond FILE_CACHE_MAX.
+  async prune() {
+    try {
+      const db = await this.open();
+      const store = db.transaction("files").objectStore("files");
+      const all = await new Promise((resolve) => {
+        const out = [];
+        const req = store.openCursor();
+        req.onsuccess = () => {
+          const cur = req.result;
+          if (!cur) return resolve(out);
+          out.push({ key: cur.key, at: (cur.value && cur.value.at) || 0 });
+          cur.continue();
+        };
+        req.onerror = () => resolve(out);
+      });
+      if (all.length <= FILE_CACHE_MAX) return;
+      all.sort((a, b) => a.at - b.at);
+      const tx = db.transaction("files", "readwrite");
+      for (const e of all.slice(0, all.length - FILE_CACHE_MAX)) {
+        tx.objectStore("files").delete(e.key);
+        const u = this.urls.get(e.key);
+        if (u) {
+          URL.revokeObjectURL(u);
+          this.urls.delete(e.key);
+        }
+      }
+    } catch {
+      // pruning is best effort
+    }
+  },
+};
+
+// dropConvoFiles removes the produced files of a conversation from the
+// IndexedDB cache: nothing renders them once the thread is gone.
+function dropConvoFiles(convo) {
+  const ids = new Set();
+  for (const m of convo.messages) {
+    for (const f of producedFiles(m)) ids.add(f.id);
+  }
+  fileCache.delMany(ids);
+}
+
+// fileCacheUrl returns a URL that reliably serves the file: the browser's
+// IndexedDB copy when one exists (fetched from the server and cached on
+// first sight), otherwise the given fallback (the server endpoint).
+async function fileCacheUrl(id, fallback) {
+  const cached = fileCache.urls.get(id);
+  if (cached) return cached;
+  let rec = await fileCache.get(id);
+  if (!rec) {
+    try {
+      const res = await fetch("/api/files/" + id);
+      if (res.ok) {
+        rec = { blob: await res.blob(), at: Date.now() };
+        await fileCache.put(id, rec);
+      }
+    } catch {
+      // offline or gone; the fallback URL still shows whatever the server has
+    }
+  }
+  if (!rec) return fallback;
+  const url = URL.createObjectURL(rec.blob);
+  fileCache.urls.set(id, url);
+  return url;
+}
+
 function uid() {
   return crypto.randomUUID
     ? crypto.randomUUID()
@@ -1431,6 +1572,7 @@ function renderSidebar() {
     del.title = "Delete";
     del.addEventListener("click", (e) => {
       e.stopPropagation();
+      dropConvoFiles(c);
       convos = convos.filter((x) => x.id !== c.id);
       if (currentId === c.id) currentId = convos.length ? convos[0].id : null;
       persist();
@@ -4960,17 +5102,26 @@ function renderChat() {
       const box = document.createElement("div");
       box.className = "produced-files";
       for (const f of produced) {
+        const serverUrl = "/api/files/" + f.id;
         if ((f.mime || "").startsWith("image/")) {
           const im = document.createElement("img");
-          im.src = "/api/files/" + f.id;
+          im.src = serverUrl;
           im.alt = f.name;
           im.className = "produced-img";
-          im.addEventListener("click", () => openOverlay('<img src="/api/files/' + f.id + '" alt="">'));
+          im.addEventListener("click", async () => {
+            const url = await fileCacheUrl(f.id, serverUrl);
+            openOverlay('<img src="' + url + '" alt="">');
+          });
           box.appendChild(im);
+          // Swap to the browser's cached copy once it resolves; this both
+          // hydrates and lazily caches the file.
+          fileCacheUrl(f.id, "").then((u) => {
+            if (u && u !== serverUrl) im.src = u;
+          });
         } else {
           const a = document.createElement("a");
           a.className = "produced-card";
-          a.href = "/api/files/" + f.id;
+          a.href = serverUrl;
           a.download = f.name;
           const label = document.createElement("span");
           label.className = "produced-name";
@@ -4980,6 +5131,9 @@ function renderChat() {
           meta.textContent = fmtSize(f.size || 0);
           a.append(label, meta);
           box.appendChild(a);
+          fileCacheUrl(f.id, "").then((u) => {
+            if (u && u !== serverUrl) a.href = u;
+          });
         }
       }
       const body = art.querySelector(".msg-body") || art.querySelector(".content");
@@ -5663,6 +5817,7 @@ function buildEditBox(m, idx) {
 
 function deleteMessage(convo, idx) {
   if (!convo || idx < 0 || idx >= convo.messages.length) return;
+  dropConvoFiles({ messages: [convo.messages[idx]] });
   convo.messages.splice(idx, 1);
   if (!convo.messages.length) {
     convos = convos.filter((c) => c.id !== convo.id);

@@ -221,7 +221,7 @@ With a local Python 3.13+: install the libraries the sandbox offers, then
 start `server.py`:
 
 ```sh
-python3 -m pip install pandas openpyxl xlrd matplotlib pyarrow pdfplumber pypdf python-docx pycairo opencv-python-headless pypotrace vtracer reportlab fpdf2
+python3 -m pip install pandas openpyxl xlrd matplotlib pyarrow pdfplumber pypdf python-docx pycairo opencv-python-headless pypotrace vtracer reportlab fpdf2 weasyprint
 python3 services/pybox/server.py          # listens on :8091
 ```
 
@@ -241,7 +241,9 @@ Notes:
 
 - The sandbox keeps **files in memory only** — uploads and produced files
   live in the webai process (per conversation session) and do not survive
-  a restart.
+  a restart. Uploads ride along with every chat request, so they come back
+  on their own; the browser additionally mirrors every **produced file**
+  into IndexedDB, so its download card keeps working after a restart.
 - Every execution runs in a fresh temp directory inside the pybox
   container, as an isolated interpreter (`python -I`), with a timeout
   (`-pybox-timeout`, default 120s; up to 5 files and 10 MB each come back

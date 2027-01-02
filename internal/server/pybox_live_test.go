@@ -41,6 +41,18 @@ func pyboxReachable(t *testing.T) bool {
 	return resp.StatusCode == 200
 }
 
+// toolErr reports whether the tool result is an error: runPythonTool puts
+// tool-level errors at the start of a line ("error: ..."), while the sandbox
+// may emit innocuous stderr noise (e.g. matplotlib's "Fontconfig error:").
+func toolErr(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "error:") {
+			return true
+		}
+	}
+	return false
+}
+
 // TestLivePyboxScript verifies the current services/pybox/server.py by
 // starting it on a spare port and running a chart through /exec: produced
 // files must come back. Skipped when python3 is missing.
@@ -84,7 +96,7 @@ func TestLivePyboxScript(t *testing.T) {
 	out := srv.runPythonTool(req, map[string]any{
 		"code": "import os\nwith open('probe.txt', 'w') as fh:\n    fh.write('hello')\nprint('done')\n",
 	})
-	if strings.Contains(out, "error:") || !strings.Contains(out, "done") {
+	if toolErr(out) || !strings.Contains(out, "done") {
 		t.Fatalf("probe run on fresh pybox:\n%s", out)
 	}
 	var found bool
@@ -142,7 +154,7 @@ func TestLivePyboxExec(t *testing.T) {
 		"code": "import pandas as pd\nprint('pybox-live-ok', pd.__version__)\nimport os\nprint('cwd files:', os.listdir('.'))\nprint('cwd:', os.getcwd())\nwith open('probe.txt', 'w') as fh:\n    fh.write('hello')\nprint('wrote probe.txt:', os.path.exists('probe.txt'))\n",
 	})
 	t.Logf("probe output:\n%s", out)
-	if strings.Contains(out, "error:") || !strings.Contains(out, "pybox-live-ok") {
+	if toolErr(out) || !strings.Contains(out, "pybox-live-ok") {
 		t.Fatalf("run_python on live pybox:\n%s", out)
 	}
 
@@ -153,7 +165,7 @@ func TestLivePyboxExec(t *testing.T) {
 		"code": "import matplotlib\nmatplotlib.use('Agg')\nimport matplotlib.pyplot as plt\n" +
 			"fig, ax = plt.subplots()\nax.plot([1, 2, 3], [2, 4, 1])\nplt.savefig('chart.png')\n",
 	})
-	if strings.Contains(out, "error:") || !strings.Contains(out, "chart.png") {
+	if toolErr(out) || !strings.Contains(out, "chart.png") {
 		t.Fatalf("chart run:\n%s", out)
 	}
 	var found bool
