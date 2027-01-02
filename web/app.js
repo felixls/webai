@@ -1546,6 +1546,132 @@ function renderMarkdown(src) {
 
 // ------------------------------------------------------------- rendering
 
+// titleEmoji picks a fallback emoji deterministically from the title text;
+// the model's own choice (when makeTitle succeeds) always wins.
+const TITLE_EMOJIS = ["\u{1F4AC}", "\u{1F4A1}", "\u{1F50D}", "\u{1F9E0}", "\u2728", "\u{1F4DD}", "\u{1F680}", "\u{1F3AF}", "\u{1F52E}", "\u{1F4DA}", "\u{1F916}", "\u{1F300}"];
+
+function titleEmoji(text) {
+  let h = 0;
+  for (const ch of String(text || "")) h = (h * 31 + (ch.codePointAt(0) || 0)) >>> 0;
+  return TITLE_EMOJIS[h % TITLE_EMOJIS.length];
+}
+
+// TITLE_EMOJI_RE matches a leading emoji on a stored title, so the model's
+// pick is never prepended with a second one.
+const TITLE_EMOJI_RE = /^(?:\p{Extended_Pictographic}|[#*0-9]\uFE0F?|\u00A9|\u00AE)\uFE0F?\s*/u;
+
+// convoLabel renders a conversation title for the sidebar: the emoji plus
+// the title, ellipsised when long. full=true returns the whole text for
+// tooltips and exports.
+function convoLabel(title, full) {
+  const s = String(title || "").trim();
+  const label = (s && TITLE_EMOJI_RE.test(s) ? s : titleEmoji(s) + " " + s) || "\u{1F4AC} Chat";
+  return full || label.length <= 44 ? label : label.slice(0, 43) + "\u2026";
+}
+
+// makeTitle asks the engine to name the conversation from the first
+// exchange: the user's prompt AND the assistant's answer, so the title
+// matches what was actually discussed. It runs after the first response;
+// the emoji is the model's choice. If the call fails, the prompt-derived
+// placeholder title stays and convoLabel falls back to a deterministic
+// emoji.
+function makeTitle(convo, prompt, answer) {
+  if (convo.titled || !prompt) return;
+  convo.titled = true;
+  const model = modelValue() || ([...(modelCache || [])].sort((a, b) => a.localeCompare(b))[0] || "");
+  const controller = new AbortController();
+  fetch("/api/chat", {
+    method: "POST",
+    headers: Object.assign({ "Content-Type": "application/json" }, engineHeaders()),
+    body: JSON.stringify({
+      stream: false,
+      // reasoning models spend most of the budget thinking; without room
+      // to finish, the one-line title gets cut (finish_reason: length).
+      max_tokens: 600,
+      ...(model ? { model } : {}),
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are a titler, not a conversationalist. Do NOT answer the " +
+            "question. Reply with exactly one line, nothing else: one emoji " +
+            "that captures the topic, a space, then a title of at most 6 " +
+            "words. No quotes, no punctuation at the end, no second line. " +
+            "Example: \u{1F680} Deploying Kubernetes to homelab",
+        },
+        { role: "user", content: "Question: " + prompt },
+        { role: "assistant", content: answer },
+        { role: "user", content: "Title (emoji + at most 6 words):" },
+      ],
+    }),
+    signal: controller.signal,
+  })
+    .then(async (r) => {
+      if (!r.ok) return null;
+      // A JSON engine answers with the full object; an SSE engine (the
+      // command backend always is one) replies with data: lines, so the
+      // stream is read and its content deltas concatenated here.
+      if ((r.headers.get("Content-Type") || "").includes("application/json")) return r.json();
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let text = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let sep;
+        while ((sep = buf.indexOf("\n\n")) !== -1) {
+          const event = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          for (const line of event.split("\n")) {
+            if (!line.startsWith("data:")) continue;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === "[DONE]") continue;
+            try {
+              const j = JSON.parse(payload);
+              const delta = j.choices && j.choices[0] && j.choices[0].delta;
+              if (delta && typeof delta.content === "string") text += delta.content;
+            } catch {
+              // keep-alive or non-JSON line; ignore
+            }
+          }
+        }
+      }
+      return text ? { choices: [{ message: { content: text } }] } : null;
+    })
+    .then((data) => {
+      const choice = data && data.choices && data.choices[0];
+      const text = choice && choice.message && choice.message.content;
+      if (!text) return;
+      // take the first line only: a chatty reply may add prose after it
+      const t = String(text)
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)[0] || "";
+      const clean = t.replace(/^["'\s]+|["'.\u201d\u2019]+$/g, "").replace(/\s+/g, " ").trim();
+      if (!clean) return;
+      convo.title = clean.slice(0, 64);
+      persist();
+      renderSidebar();
+    })
+    .catch(() => {});
+}
+
+// maybeTitle names the conversation after the first exchange once the
+// answer exists: the first user message plus the first real assistant
+// reply are sent to the model, which picks the emoji and writes the title.
+function maybeTitle(convo) {
+  const user = convo.messages.find((m) => m.role === "user");
+  if (!user) return;
+  const answer = convo.messages.find(
+    (m) => m.role === "assistant" && !m.pending && (m.content || (m.research && m.research.status === "done")),
+  );
+  if (!answer) return;
+  const prompt = user.content || (user.files && user.files.length ? user.files.map((f) => f.name).join(", ") : "attached media");
+  makeTitle(convo, prompt, (answer.content || "").slice(0, 240));
+}
+
 function renderSidebar() {
   const nav = $("#convo-list");
   nav.innerHTML = "";
@@ -1555,7 +1681,8 @@ function renderSidebar() {
 
     const open = document.createElement("button");
     open.className = "convo-open";
-    open.textContent = c.title || "(untitled)";
+    open.textContent = convoLabel(c.title);
+    open.title = convoLabel(c.title, true); // hover reveals the full title
     open.addEventListener("click", () => {
       currentId = c.id;
       editingUid = null;
@@ -1621,6 +1748,24 @@ function toolDetail(a) {
 
 // The web tools the model used during this answer, shown as small status
 // rows above the content.
+function toolLabel(name) {
+  return (
+    name === "web_search" ? "search" :
+    name === "web_fetch" ? "fetch" :
+    name === "run_python" ? "python" :
+    name === "list_files" ? "files" :
+    name === "stock_chart" ? "chart" :
+    name === "weather_forecast" ? "weather" :
+    name === "product_search" ? "products" :
+    name === "memory_query" ? "memory" :
+    name === "memory_search" ? "memory" :
+    name === "memory_get" ? "memory" :
+    name === "memory_add" ? "memory+" :
+    name === "memory_update" ? "memory~" :
+    name
+  );
+}
+
 function toolActivity(m) {
   if (!m.activity || !m.activity.length) return null;
   const box = document.createElement("div");
@@ -1631,20 +1776,7 @@ function toolActivity(m) {
 
     const name = document.createElement("span");
     name.className = "tool-name";
-    name.textContent =
-      a.name === "web_search" ? "search" :
-      a.name === "web_fetch" ? "fetch" :
-      a.name === "run_python" ? "python" :
-      a.name === "list_files" ? "files" :
-      a.name === "stock_chart" ? "chart" :
-      a.name === "weather_forecast" ? "weather" :
-      a.name === "product_search" ? "products" :
-      a.name === "memory_query" ? "memory" :
-      a.name === "memory_search" ? "memory" :
-      a.name === "memory_get" ? "memory" :
-      a.name === "memory_add" ? "memory+" :
-      a.name === "memory_update" ? "memory~" :
-      a.name;
+    name.textContent = toolLabel(a.name);
 
     const detail = document.createElement("span");
     detail.className = "tool-detail";
@@ -1663,6 +1795,128 @@ function toolActivity(m) {
     box.appendChild(row);
   }
   return box;
+}
+
+// -------------------------------------------------------------- exports
+
+// exportData serialises the open conversation for JSON; images are
+// counted and files listed by name so the export stays small.
+function exportData(convo) {
+  return {
+    title: convo.title || "(untitled)",
+    updated: new Date(convo.updatedAt || Date.now()).toISOString(),
+    exported: new Date().toISOString(),
+    messages: convo.messages
+      .filter((m) => m.role === "user" || (m.role === "assistant" && (m.content || (m.activity && m.activity.length))))
+      .map((m) => {
+        const view = messageView(m);
+        const out = { role: m.role, content: view.content };
+        if (m.role === "assistant" && view.reasoning) out.reasoning = view.reasoning;
+        if (m.role === "assistant" && m.activity) out.tools = m.activity.map((a) => ({ name: a.name, args: a.args, result: a.result }));
+        if (m.images && m.images.length) out.images = m.images.length;
+        if (m.files && m.files.length) out.files = m.files.map((f) => ({ name: f.name, mime: f.mime, size: f.size }));
+        return out;
+      }),
+  };
+}
+
+function exportFilename(convo, ext) {
+  const base = (convo.title || "conversation")
+    .replace(/^\S+\s+/u, "") // drop the leading emoji of generated titles
+    .replace(/[^\w\s-]/g, "")
+    .trim()
+    .replace(/\s+/g, "-")
+    .slice(0, 60);
+  return (base || "conversation") + "." + ext;
+}
+
+function exportMarkdown(convo) {
+  const lines = ["# " + (convo.title || "Conversation"), ""];
+  for (const m of convo.messages) {
+    const view = messageView(m);
+    if (m.role === "user") {
+      lines.push("## \u{1F9D1} You", "");
+      if (view.content) lines.push(view.content, "");
+      if (m.images && m.images.length) lines.push("_(" + m.images.length + " image(s) attached)_", "");
+      if (m.files && m.files.length) lines.push("_Attached: " + m.files.map((f) => f.name).join(", ") + "_", "");
+    } else if (m.content || (m.activity && m.activity.length)) {
+      lines.push("## \u{1F916} Assistant", "");
+      if (m.activity && m.activity.length) {
+        for (const a of m.activity) {
+          lines.push("- \u{1F527} `" + a.name + "`: " + String(toolDetail(a)).replace(/\n/g, " "));
+        }
+        lines.push("");
+      }
+      if (view.content) lines.push(view.content, "");
+    }
+  }
+  return lines.join("\n");
+}
+
+function downloadText(name, mime, text) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: mime }));
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+
+// exportPDF opens a printable window that re-renders the conversation
+// through renderMarkdown, so code highlighting, math and the app's own
+// styles all apply; the browser's print dialog saves it as PDF.
+function exportPDF(convo) {
+  const css = `
+    body { font: 14px/1.55 -apple-system, "Segoe UI", Roboto, sans-serif; color: #1c1e21; margin: 32px auto; max-width: 720px; padding: 0 16px; }
+    h1 { font-size: 1.4em; border-bottom: 1px solid #ddd; padding-bottom: 8px; }
+    h2 { font-size: 1em; color: #555; margin: 22px 0 6px; }
+    p { margin: 8px 0; }
+    pre { background: #f4f4f5; padding: 10px 12px; border-radius: 6px; overflow-x: auto; font-size: 0.85em; }
+    code { background: #f4f4f5; border-radius: 4px; padding: 1px 4px; font-size: 0.85em; }
+    pre code { background: none; padding: 0; }
+    table { border-collapse: collapse; margin: 8px 0; }
+    th, td { border: 1px solid #ccc; padding: 4px 8px; }
+    blockquote { border-left: 3px solid #ccc; margin: 8px 0; padding: 2px 12px; color: #555; }
+    .tools-used { color: #777; font-size: 0.85em; margin: 4px 0; }
+    .tool-row { display: flex; gap: 8px; }
+    .msg.user .content { background: #eef2f7; border-radius: 10px; padding: 8px 12px; max-width: 75%; margin-left: auto; display: table; }
+    .katex { font-size: 1.05em; }
+    @media print { body { margin: 0; } }`;
+  let body = "<h1>" + esc(convo.title || "Conversation") + "</h1>";
+  for (const m of convo.messages) {
+    const view = messageView(m);
+    if (m.role === "user") {
+      let inner = esc(view.content).replace(/\n/g, "<br>");
+      if (m.images && m.images.length) inner += " <em>(" + m.images.length + " image(s) attached)</em>";
+      if (m.files && m.files.length) inner += "<p><em>Attached: " + esc(m.files.map((f) => f.name).join(", ")) + "</em></p>";
+      body += '<div class="msg user"><h2>\u{1F9D1} You</h2><div class="content"><p>' + inner + "</p></div></div>";
+    } else if (view.content || (m.activity && m.activity.length)) {
+      let inner = "";
+      if (m.activity && m.activity.length) {
+        inner += '<div class="tools-used">' + m.activity.map((a) => '<div class="tool-row"><span>\u{1F527} ' + esc(a.name) + "</span><span>" + esc(String(toolDetail(a))) + "</span></div>").join("") + "</div>";
+      }
+      inner += renderMarkdown(view.content);
+      body += '<div class="msg assistant"><h2>\u{1F916} Assistant</h2>' + inner + "</div>";
+    }
+  }
+  const win = window.open("", "_blank");
+  if (!win) { showNotice("Allow pop-ups to export the PDF"); return; }
+  win.document.write(
+    "<!doctype html><html><head><meta charset='utf-8'><title>" + esc(convo.title || "Conversation") + "</title>"
+    + "<style>" + css + "</style></head><body>"
+    + body
+    + "<script>window.onload = () => setTimeout(() => window.print(), 300);<\/script>"
+    + "</body></html>",
+  );
+  win.document.close();
+}
+
+function exportConvo(fmt) {
+  const convo = currentConvo();
+  if (!convo || !convo.messages.length) { showNotice("Nothing to export yet"); return; }
+  if (fmt === "json") downloadText(exportFilename(convo, "json"), "application/json", JSON.stringify(exportData(convo), null, 2));
+  else if (fmt === "md") downloadText(exportFilename(convo, "md"), "text/markdown", exportMarkdown(convo));
+  else exportPDF(convo);
 }
 
 // producedFiles extracts the files a run_python tool call produced: the
@@ -5858,11 +6112,17 @@ async function send() {
   if ((!text && !attachments.length && !dataFiles.length) || activeStream) return;
 
   const convo = ensureConvo();
+  const hadTitle = !!convo.title;
   const userMsg = { uid: uid(), role: "user", content: text };
   if (attachments.length) userMsg.images = attachments.slice();
   if (dataFiles.length) userMsg.files = dataFiles.map((f) => ({ name: f.name, mime: f.mime, dataUrl: f.dataUrl, size: f.size }));
   convo.messages.push(userMsg);
-  if (!convo.title) convo.title = (text || "media").replace(/\s+/g, " ").slice(0, 48);
+  // Placeholder title from the prompt; once the answer arrives,
+  // maybeTitle() replaces it with a model-written title built from both
+  // messages. Follow-up turns keep the existing title.
+  if (!hadTitle) {
+    convo.title = (text || "media").replace(/\s+/g, " ").slice(0, 48);
+  }
   touchConvo(convo);
 
   $("#input").value = "";
@@ -5941,6 +6201,7 @@ async function deepResearchRun(convo, userMsg, msg) {
       msg.content = job.report || "(empty report)";
       msg.pending = false;
       scheduleRender();
+      maybeTitle(convo);
       persist();
       loadFollowups(convo, msg);
       return;
@@ -6098,6 +6359,7 @@ async function chat(convo, msg) {
     activeStream = null;
     setStreamingUI(false);
     touchConvo(convo);
+    maybeTitle(convo);
     renderChat();
     renderSidebar();
     persist();
@@ -6199,6 +6461,29 @@ $("#toggle-fullscreen").addEventListener("click", () => {
   } else {
     document.exitFullscreen();
   }
+});
+
+// the export menu opens under the topbar button and closes on any outside
+// click or menu pick
+const exportBtn = $("#export");
+const exportMenu = $("#export-menu");
+exportBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  exportMenu.hidden = !exportMenu.hidden;
+  exportBtn.setAttribute("aria-expanded", String(!exportMenu.hidden));
+});
+document.addEventListener("click", (e) => {
+  if (!exportMenu.contains(e.target) && e.target !== exportBtn) {
+    exportMenu.hidden = true;
+    exportBtn.setAttribute("aria-expanded", "false");
+  }
+});
+exportMenu.addEventListener("click", (e) => {
+  const item = e.target.closest("[data-fmt]");
+  if (!item) return;
+  exportMenu.hidden = true;
+  exportBtn.setAttribute("aria-expanded", "false");
+  exportConvo(item.dataset.fmt);
 });
 
 $("#toggle-theme").addEventListener("click", () => {
